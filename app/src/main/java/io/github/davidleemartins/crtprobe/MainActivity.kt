@@ -698,16 +698,19 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             }
             appendLine("  reported:  frame ${fmtUs(fdMean)} µs, exposure ${fmtUs(expMean)} µs")
             appendLine("  measured:  median ${fmtUs(median)} µs, span mean ${fmtUs(span)} µs (%.3f fps), std ${fmtUs(std)} µs".format(1e9 / span))
+            val batch = kotlin.math.max(1, (median / fdMean).roundToInt())
+            if (batch > 1) appendLine("  note:      one frame report per $batch frames → ${fmtUs(span / batch)} µs per frame (%.3f fps)".format(batch * 1e9 / span))
             appendLine("             min ${fmtUs(intervals.minOrNull() ?: Double.NaN)}  max ${fmtUs(intervals.maxOrNull() ?: Double.NaN)} µs, ${res.frames.size} frames")
             if (c.manual) {
                 // 0.5% tolerance covers the ~0.07% clock offset and the camera's rounding.
-                val fdOk = kotlin.math.abs(span - c.frameDurationNs) / c.frameDurationNs < 0.005
+                val perFrame = span / kotlin.math.max(1, (median / fdMean).roundToInt())
+                val fdOk = kotlin.math.abs(perFrame - c.frameDurationNs) / c.frameDurationNs < 0.005
                 val expOk = kotlin.math.abs(expMean - c.exposureNs) / c.exposureNs < 0.01
                 appendLine("  verdict:   frame timing ${if (fdOk) "FOLLOWED the request" else "did NOT follow the request"}; " +
                     "exposure ${if (expOk) "followed" else "did NOT follow"}")
             }
         }
-        appendLine("If case 2 or 5 followed its request, high frame rates with CRT sync may be possible on this phone.")
+        appendLine("The preview only receives some frames in this mode; use the recording test for the full picture.")
     }
 
     /**
@@ -729,9 +732,10 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         val iso = progressToIso(isoBar.progress)
         fun ns(x: Double) = x.roundToLong()
         val cases = listOf(
-            ProbeCamera.HighSpeedCase("%.3f fps: manual frame T in [60,120]".format(hz), Range(60, 120), true, ns(t / 2), ns(t), iso),
+            // Exposure = one full refresh period, so the dark band is as small as possible.
+            ProbeCamera.HighSpeedCase("%.3f fps: manual frame T in [60,120]".format(hz), Range(60, 120), true, ns(t), ns(t), iso),
             ProbeCamera.HighSpeedCase("%.3f fps: manual frame 2T in [30,120]".format(hz / 2), Range(30, 120), true, ns(t), ns(2 * t), iso),
-            ProbeCamera.HighSpeedCase("%.3f fps: manual frame T in [120,120]".format(hz), Range(120, 120), true, ns(t / 2), ns(t), iso),
+            ProbeCamera.HighSpeedCase("%.3f fps: manual frame T in [120,120]".format(hz), Range(120, 120), true, ns(t), ns(t), iso),
             ProbeCamera.HighSpeedCase("baseline: auto exposure, fixed 120 fps", Range(120, 120), false, 0, 0, iso),
         )
         setBusy(true)
@@ -741,7 +745,10 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         cam.post {
             collector = null
             cam.runHighSpeedRecordingTests(cases, recordMs = 5_000, skip = 30, orientationHint = hint,
-                openVideo = { c -> store.createVideo("hs-case${cases.indexOf(c) + 1}") },
+                openVideo = { c ->
+                    val fps = if (c.manual) "%.3ffps".format(1e9 / c.frameDurationNs) else "auto120"
+                    store.createVideo("hs-case${cases.indexOf(c) + 1}-$fps")
+                },
                 closeVideo = { v, ok -> store.finishVideo(v, ok) },
                 onProgress = { msg -> runOnUiThread { appendOutput(msg) } },
                 onDone = { recs, error ->
@@ -784,28 +791,29 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                     (sorted.last().frameNumber - sorted.first().frameNumber)
                 val fdMean = rec.frames.mapNotNull { it.frameDurationNs }.average()
                 val expMean = rec.frames.mapNotNull { it.exposureNs }.average()
+                // In high-speed mode this camera sends one frame report per batch of
+                // frames, so consecutive reports are `batch` frames apart.
+                val batch = kotlin.math.max(1, (median / fdMean).roundToInt())
+                val perFrame = span / batch
                 appendLine("  reported:  frame ${fmtUs(fdMean)} µs, exposure ${fmtUs(expMean)} µs")
-                appendLine("  results:   ${rec.frames.size} in 5 s, median interval ${fmtUs(median)} µs, " +
-                    "span mean ${fmtUs(span)} µs (%.3f fps)".format(1e9 / span))
-                val ratio = median / fdMean
-                appendLine("  ratio measured/reported: %.3f  →  %s".format(ratio, when {
-                    kotlin.math.abs(ratio - 1) < 0.02 -> "sensor runs at the reported rate (explanation A)"
-                    kotlin.math.abs(ratio - 2) < 0.04 -> "frames are 2x the reported length (explanation B)"
-                    else -> "neither 1x nor 2x; see the CSV"
-                }))
+                appendLine("  reports:   ${rec.frames.size} in 5 s, one per $batch frame(s), ${fmtUs(span)} µs apart")
+                appendLine("  sensor:    ${fmtUs(perFrame)} µs per frame (%.3f fps)".format(1e9 / perFrame) +
+                    if (c.manual) ", ${"%+.0f".format((perFrame - c.frameDurationNs) / c.frameDurationNs * 1e6)} ppm vs request" else "")
                 if (c.manual) {
-                    val followed = kotlin.math.abs(span - c.frameDurationNs) / c.frameDurationNs < 0.005
-                    appendLine("  vs request: ${"%+.0f".format((span - c.frameDurationNs) / c.frameDurationNs * 1e6)} ppm → " +
-                        if (followed) "FOLLOWED the request" else "did NOT follow the request")
+                    val followed = kotlin.math.abs(perFrame - c.frameDurationNs) / c.frameDurationNs < 0.005
+                    appendLine("  verdict:   frame timing ${if (followed) "FOLLOWED" else "did NOT follow"} the request" +
+                        "; exposure ${if (kotlin.math.abs(expMean - c.exposureNs) / c.exposureNs < 0.01) "followed" else "did NOT follow"}")
                 }
             } else {
-                appendLine("  no capture results")
+                appendLine("  no frame reports")
             }
             val check = checks.getOrNull(i)
             appendLine("  " + (check?.report() ?: if (rec.recorded) "file not checked" else "no file saved"))
             rec.video?.let { if (rec.recorded) appendLine("  saved: Movies/crt-probe/${it.displayName}") }
         }
-        appendLine("Explanation A in case 1 means 60 fps CRT sync recording is possible; in case 2, 30.075 fps for ~60.1 Hz sources.")
+        appendLine("Note: within each batch the file's frame times are spaced as if at 120 fps, so they alternate")
+        appendLine("(e.g. 8.3 / 24.9 ms at 60 fps). The file's AVERAGE interval is the real rate. Filming a CRT")
+        appendLine("shows whether the frames themselves are evenly spaced: the band should hold still frame to frame.")
     }
 
     /**

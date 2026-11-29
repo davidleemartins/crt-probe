@@ -20,14 +20,17 @@ object VideoCheck {
         val minIntervalUs: Long,
         val maxIntervalUs: Long,
         val containerFps: Int?,
+        /** Most common spacings between stored frame times (rounded to 10 µs), with counts. */
+        val commonIntervals: List<Pair<Long, Int>>,
         val error: String?,
     ) {
         fun report(): String = buildString {
             if (error != null) { append("video check failed: $error"); return@buildString }
-            append("file: $frames frames over %.2f s, median interval %.1f µs (%.3f fps), ".format(
-                durationUs / 1e6, medianIntervalUs, 1e6 / medianIntervalUs))
-            append("mean %.1f µs, min $minIntervalUs, max $maxIntervalUs µs".format(meanIntervalUs))
+            append("file: $frames frames over %.2f s, average interval %.1f µs (%.3f fps)".format(
+                durationUs / 1e6, meanIntervalUs, 1e6 / meanIntervalUs))
             if (containerFps != null) append(", container says $containerFps fps")
+            append("\n        frame-time spacing: ")
+            append(commonIntervals.joinToString(", ") { (us, n) -> "$us µs ×$n" })
         }
     }
 
@@ -69,6 +72,8 @@ object VideoCheck {
                 minIntervalUs = sortedI.first(),
                 maxIntervalUs = sortedI.last(),
                 containerFps = fps,
+                commonIntervals = intervals.groupingBy { (it + 5) / 10 * 10 }.eachCount()
+                    .entries.sortedByDescending { it.value }.take(3).map { it.key to it.value },
                 error = null,
             )
         } catch (e: Exception) {
@@ -78,5 +83,5 @@ object VideoCheck {
         }
     }
 
-    private fun empty(msg: String) = Result(0, 0, Double.NaN, Double.NaN, 0, 0, null, msg)
+    private fun empty(msg: String) = Result(0, 0, Double.NaN, Double.NaN, 0, 0, null, emptyList(), msg)
 }
