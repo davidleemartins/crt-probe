@@ -19,6 +19,8 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -116,6 +118,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         super.onCreate(savedInstanceState)
         store = ResultsStore(this)
         setContentView(buildUi())
+        enterImmersive()
         appendOutput("crt-probe ${appVersion}  session ${store.sessionName}\n" +
             "Results: Download/crt-probe/${store.sessionName}/ and\n" +
             "Android/data/$packageName/files/results/${store.sessionName}/\n")
@@ -133,6 +136,23 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     override fun onPause() {
         stopEverything()
         super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enterImmersive()
+    }
+
+    /**
+     * Hide the status and navigation bars (swipe from an edge to show them
+     * briefly). Since Android 15 apps draw behind the system bars by default,
+     * which is what made the clock overlap the readout.
+     */
+    private fun enterImmersive() {
+        window.insetsController?.let {
+            it.hide(WindowInsets.Type.systemBars())
+            it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -185,12 +205,12 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         val c = collector
         if (c != null && c.accept(frame) && collector === c) collector = null
         if (++liveCounter % 8 == 0) {
-            val text = "exp ${frame.exposureNs?.let { fmtUs(it.toDouble()) } ?: "?"} µs   " +
+            val text = (if (camera?.isRecording == true) "● REC   " else "") +
+                (if (intervalNs > 0) "%.3f fps".format(1e9 / intervalNs) else "-- fps") +
+                "   Δt ${fmtUs(intervalNs.toDouble())} µs\n" +
+                "exp ${frame.exposureNs?.let { fmtUs(it.toDouble()) } ?: "?"} µs   " +
                 "frame ${frame.frameDurationNs?.let { fmtUs(it.toDouble()) } ?: "?"} µs   " +
-                "Δt ${fmtUs(intervalNs.toDouble())} µs   " +
-                (if (intervalNs > 0) "%.3f fps   ".format(1e9 / intervalNs) else "") +
-                "ISO ${frame.sensitivity ?: "?"}" +
-                (if (camera?.isRecording == true) "   ● REC" else "")
+                "ISO ${frame.sensitivity ?: "?"}"
             runOnUiThread { live.text = text }
         }
     }
@@ -458,6 +478,17 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     private fun setBusy(b: Boolean) {
         busy = b
         actionButtons.forEach { it.isEnabled = !b }
+        statusText.text = if (b) "running…" else ""
+        if (b) showTab(results = true)
+    }
+
+    private fun showTab(results: Boolean) {
+        controlsScroll.visibility = if (results) View.GONE else View.VISIBLE
+        outputScroll.visibility = if (results) View.VISIBLE else View.GONE
+        controlsTab.isSelected = !results
+        resultsTab.isSelected = results
+        controlsTab.alpha = if (results) 0.55f else 1f
+        resultsTab.alpha = if (results) 1f else 0.55f
     }
 
     // ---- Slider mapping ----
@@ -524,10 +555,16 @@ class MainActivity : Activity(), ProbeCamera.Listener {
 
     private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).roundToInt()
 
-    private fun label(text: String) = TextView(this).apply {
+    private fun label(text: String, sizeSp: Float = 11f) = TextView(this).apply {
         this.text = text
         setTextColor(Color.LTGRAY)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+    }
+
+    private fun sectionTitle(text: String) = label(text.uppercase(), 10f).apply {
+        setTextColor(0xFF8FB8A0.toInt())
+        letterSpacing = 0.08f
+        setPadding(0, dp(8), 0, dp(2))
     }
 
     private fun field(initial: String, hint: String, type: Int, widthDp: Int) = EditText(this).apply {
@@ -536,18 +573,21 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         inputType = type
         setTextColor(Color.WHITE)
         setHintTextColor(Color.GRAY)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         isSingleLine = true
+        setPadding(dp(4), dp(2), dp(4), dp(4))
         layoutParams = LinearLayout.LayoutParams(dp(widthDp), ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
     private fun button(text: String, action: Boolean = true, onClick: () -> Unit) = Button(this).apply {
         this.text = text
         isAllCaps = false
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         minHeight = 0
         minimumHeight = 0
-        setPadding(dp(8), dp(4), dp(8), dp(4))
+        minWidth = 0
+        minimumWidth = 0
+        setPadding(dp(10), dp(6), dp(10), dp(6))
         setOnClickListener { onClick() }
         if (action) actionButtons += this
     }
@@ -558,12 +598,35 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         views.forEach { addView(it) }
     }
 
+    /** A row of buttons that share the width equally. */
+    private fun buttonRow(vararg buttons: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        buttons.forEach {
+            addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            })
+        }
+    }
+
+    /** Label on the left, slider filling the rest of the row. */
+    private fun sliderRow(lbl: TextView, bar: SeekBar) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(lbl, LinearLayout.LayoutParams(dp(92), ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(bar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
+    private lateinit var controlsScroll: ScrollView
+    private lateinit var controlsTab: Button
+    private lateinit var resultsTab: Button
+    private lateinit var statusText: TextView
+
     private fun buildUi(): View {
         val decimal = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
         val integer = InputType.TYPE_CLASS_NUMBER
         val signed = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
 
-        // Left: preview with a live readout on top.
+        // Left: preview, with a small live readout along the bottom edge.
         texture = AspectTextureView(this).apply {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
@@ -579,9 +642,9 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         }
         live = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0x99000000.toInt())
+            setBackgroundColor(0xAA000000.toInt())
             typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setPadding(dp(6), dp(3), dp(6), dp(3))
             text = "waiting for camera…"
         }
@@ -590,24 +653,41 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             addView(texture, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
             addView(live, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START))
         }
 
-        // Right: controls.
-        refreshField = field("60.00", "Hz", decimal, 80)
-        kField = field("", "auto", integer, 50)
+        // Right: tab bar, then either the controls or the results.
+        controlsTab = button("Controls", action = false) { showTab(results = false) }
+        resultsTab = button("Results", action = false) { showTab(results = true) }
+        statusText = label("").apply {
+            setTextColor(0xFFFFD27A.toInt())
+            gravity = Gravity.END
+        }
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(4), dp(8), dp(2))
+            addView(controlsTab)
+            addView(resultsTab)
+            addView(statusText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+
+        refreshField = field("60.00", "Hz", decimal, 76)
+        kField = field("", "auto", integer, 52)
         periodsField = field("1", "1", integer, 40)
-        nudgeField = field("500", "µs", signed, 70)
+        nudgeField = field("500", "µs", signed, 64)
 
         val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         presets.forEach { hz ->
             presetRow.addView(button("%.2f".format(hz), action = false) {
                 refreshField.setText("%.2f".format(hz))
                 applyFromFields()
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(4)
             })
         }
 
-        planText = label("").apply { setTextColor(Color.WHITE) }
+        planText = label("", 11f).apply { setTextColor(Color.WHITE) }
 
         isoLabel = label("ISO")
         isoBar = SeekBar(this).apply {
@@ -622,62 +702,85 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         awbLock = CheckBox(this).apply {
             text = "Lock white balance"
             setTextColor(Color.LTGRAY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setOnCheckedChangeListener { _, _ -> reapply() }
         }
 
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            addView(row(label("Refresh "), refreshField, label("  k "), kField, label("  exp periods "), periodsField))
-            addView(HorizontalScrollView(this@MainActivity).apply { addView(presetRow) })
+            setPadding(dp(10), 0, dp(10), dp(8))
+
+            addView(sectionTitle("CRT refresh"))
+            addView(row(refreshField, label(" Hz  "), button("Apply") { applyFromFields() }))
+            addView(HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(presetRow)
+            })
             addView(planText)
-            addView(isoLabel); addView(isoBar)
-            addView(focusLabel); addView(focusBar)
+
+            addView(sectionTitle("Image"))
+            addView(sliderRow(isoLabel, isoBar))
+            addView(sliderRow(focusLabel, focusBar))
             addView(awbLock)
-            addView(row(
-                button("Apply") { applyFromFields() },
+
+            addView(sectionTitle("Tests"))
+            addView(buttonRow(
                 button("Run test (300)") { runSingleTest() },
                 button("Run all presets") { runAllPresets() },
             ))
-            addView(row(
-                label("Nudge "), nudgeField, label(" µs "),
-                button("Phase nudge") { runNudge() },
-                button("Record 10 s") { runRecording() },
-            ))
-            addView(row(
+            addView(row(label("Nudge "), nudgeField, label(" µs  "), button("Phase nudge") { runNudge() }))
+            addView(buttonRow(button("Record 10 s") { runRecording() }))
+
+            addView(sectionTitle("Advanced"))
+            addView(row(label("k "), kField, label("   exposure periods "), periodsField))
+
+            addView(sectionTitle("Output"))
+            addView(buttonRow(
                 button("Share summary", action = false) { shareSummary() },
-                button("Camera info", action = false) { appendOutput(characteristicsText) },
+                button("Camera info", action = false) { appendOutput(characteristicsText); showTab(results = true) },
                 button("Clear", action = false) { output.text = "" },
             ))
         }
-        val controlsScroll = ScrollView(this).apply { addView(controls) }
+        controlsScroll = ScrollView(this).apply { addView(controls) }
 
         output = TextView(this).apply {
             typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             setTextColor(0xFFB8F0C8.toInt())
             setTextIsSelectable(true)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(10), dp(4), dp(10), dp(8))
         }
         outputScroll = ScrollView(this).apply {
             setBackgroundColor(0xFF101010.toInt())
             addView(output)
         }
 
+        val content = FrameLayout(this).apply {
+            addView(controlsScroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(outputScroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+
         val rightPane = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF1E1E1E.toInt())
-            addView(controlsScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.1f))
-            addView(outputScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(tabBar)
+            addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
 
-        return LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.BLACK)
-            addView(previewPane, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.35f))
+            addView(previewPane, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f))
             addView(rightPane, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            // Keep content clear of the camera cutout and any system bar that is showing.
+            setOnApplyWindowInsetsListener { v, insets ->
+                val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(i.left, i.top, i.right, i.bottom)
+                insets
+            }
         }
+        showTab(results = false)
+        return root
     }
 
     private fun sliderListener() = object : SeekBar.OnSeekBarChangeListener {
