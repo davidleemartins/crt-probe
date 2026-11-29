@@ -38,7 +38,7 @@ dark band stops moving.
 | Button | What it does |
 | --- | --- |
 | Debug testing | Runs the current diagnostic step: High-speed band calibration at the entered refresh rate (about 40 s). |
-| High-speed band calibration | In the fixed 120 fps mode at one frame per CRT refresh: measures how fast the band drifts in the preview at two frame durations, solves for zero drift, refines twice, tests a one-batch phase nudge, then records 8 s at the sync exposure and 5 s at half exposure. The whole calibration is also recorded. Uses the CRT itself as the timing reference. |
+| High-speed band calibration | Fixed 120 fps mode, one frame per CRT refresh. Sweeps the band across the screen to find the screen area, measures drift at two frame lengths to find zero drift, mixes two of the camera's frame-length steps in a repeating pattern so the average drift is zero, parks the band edge 30% down the screen with nudges and holds it for 5 s, then records 8 s at the sync exposure. Uses the CRT itself as the timing reference; the calibration is recorded too. |
 | Calibrate lock | Adjusts the request until the real frame interval (from timestamps) equals k × refresh period, mixing two of the camera's step sizes in a 20-frame pattern if needed. Later tests at that rate use it. |
 | High-speed test (preview) | Switches to the 120/240 fps mode and checks whether manual exposure and frame duration are honored there. The preview stream only receives every 2nd or 4th frame in this mode. |
 | High-speed recording test | Records four 5 s clips in the high-speed mode with manual timing, then checks both the camera's frame timestamps and the timestamps stored in each MP4 to find the true sensor rate. |

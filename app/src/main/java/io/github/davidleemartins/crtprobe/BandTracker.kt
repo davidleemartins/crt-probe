@@ -62,11 +62,16 @@ object BandTracker {
         searchRadius: Int = 30,
         margin: Double = 0.06,
         minContrast: Double = 30.0,
+        /** Screen region to search (rows); null = use [margin]. Keeps the static screen border out. */
+        region: IntRange? = null,
+        /** Half-width of the gradient in rows; wider finds soft edges (the real band edge is soft). */
+        span: Int = 2,
+        smoothRadius: Int = 2,
     ): Edges {
-        val p = smooth(profile)
+        val p = smooth(profile, smoothRadius)
         val n = p.size
-        val lo = max(2, (n * margin).toInt())
-        val hi = min(n - 3, n - (n * margin).toInt())
+        val lo = max(span, region?.first ?: (n * margin).toInt())
+        val hi = min(n - span - 1, region?.last ?: (n - (n * margin).toInt()))
         if (hi - lo < 10) return Edges(Double.NaN, Double.NaN, 0.0)
         var mx = -Double.MAX_VALUE
         var mn = Double.MAX_VALUE
@@ -75,7 +80,7 @@ object BandTracker {
         if (contrast < minContrast) return Edges(Double.NaN, Double.NaN, contrast)
 
         val g = DoubleArray(n)
-        for (i in lo until hi) g[i] = p[i + 2] - p[i - 2]
+        for (i in lo until hi) g[i] = p[i + span] - p[i - span]
         val threshold = 0.25 * contrast
 
         fun pick(prev: Double, sign: Int): Double {
@@ -88,13 +93,18 @@ object BandTracker {
                 if (v > bestVal) { bestVal = v; best = i }
             }
             if (best < 0) return Double.NaN
-            // Parabolic sub-row refinement of the gradient peak.
-            val y0 = sign * g[best - 1]
-            val y1 = sign * g[best]
-            val y2 = sign * g[best + 1]
-            val denom = y0 - 2 * y1 + y2
-            val off = if (denom != 0.0) (0.5 * (y0 - y2) / denom).coerceIn(-0.5, 0.5) else 0.0
-            return best + off
+            // Centre of the gradient peak: weighted centroid of the contiguous rows
+            // above half the peak. Handles soft (ramped) edges, whose gradient is a
+            // plateau rather than a sharp spike.
+            val half = bestVal / 2
+            var l = best
+            var r = best
+            while (l - 1 >= lo && sign * g[l - 1] > half) l--
+            while (r + 1 < hi && sign * g[r + 1] > half) r++
+            var wsum = 0.0
+            var w = 0.0
+            for (i in l..r) { val v = sign * g[i] - half; wsum += v * i; w += v }
+            return if (w > 0) wsum / w else best.toDouble()
         }
         return Edges(pick(prevFalling, -1), pick(prevRising, 1), contrast)
     }
@@ -162,4 +172,58 @@ object BandTracker {
      */
     fun pxPerMicrosecond(s0: Double, s1: Double, deltaNs: Long, fps: Double): Double =
         (s1 - s0) / (deltaNs / 1000.0 * fps)
+
+    /**
+     * Where the CRT screen is, from a fast sweep: while the band moves quickly,
+     * every row of the screen is lit at some point, while the bezel never is.
+     * [maxProfile] is the brightest each row got during the sweep. Returns the
+     * longest run of rows brighter than halfway between the darkest and
+     * brightest rows, shrunk by [insetFraction] on each side, or null.
+     */
+    fun screenRegion(maxProfile: FloatArray, insetFraction: Double = 0.04): IntRange? {
+        if (maxProfile.isEmpty()) return null
+        val sorted = maxProfile.sorted()
+        val dark = sorted[(sorted.size * 0.05).toInt()]
+        val lit = sorted[(sorted.size * 0.90).toInt()]
+        if (lit - dark < 40) return null
+        val thr = dark + (lit - dark) / 2
+        var bestStart = -1; var bestLen = 0; var start = -1
+        for (i in maxProfile.indices) {
+            if (maxProfile[i] > thr) {
+                if (start < 0) start = i
+                val len = i - start + 1
+                if (len > bestLen) { bestLen = len; bestStart = start }
+            } else start = -1
+        }
+        if (bestLen < maxProfile.size / 5) return null
+        val inset = (bestLen * insetFraction).toInt()
+        return (bestStart + inset)..(bestStart + bestLen - 1 - inset)
+    }
+
+    /**
+     * Fraction of batches that should use setting B so the average drift is
+     * zero, given drift sA with setting A and sB with setting B (opposite signs).
+     */
+    fun ditherFraction(sA: Double, sB: Double): Double {
+        if (sA == sB) return 0.0
+        return (sA / (sA - sB)).coerceIn(0.0, 1.0)
+    }
+
+    /** Spread [countB] B entries evenly over [length] slots (true = B). */
+    fun spread(countB: Int, length: Int): List<Boolean> =
+        (0 until length).map { i -> ((i + 1) * countB) / length > (i * countB) / length }
+
+    /**
+     * Phase shift (µs, may be negative) that moves the band edge from [currentRow]
+     * to [targetRow]. The band pattern repeats every refresh period, which is
+     * |g| x period px on screen, so the shortest equivalent move is chosen.
+     */
+    fun parkShiftUs(currentRow: Double, targetRow: Double, gPxPerUs: Double, periodUs: Double): Double {
+        val periodPx = abs(gPxPerUs) * periodUs
+        var d = targetRow - currentRow
+        if (periodPx > 0) {
+            d = ((d + periodPx / 2) % periodPx + periodPx) % periodPx - periodPx / 2
+        }
+        return d / gPxPerUs
+    }
 }

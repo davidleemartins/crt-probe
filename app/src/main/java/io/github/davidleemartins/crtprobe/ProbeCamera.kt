@@ -631,8 +631,16 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
     }
 
     /** Replace the repeating burst. Returns an error or null. Camera thread. */
-    fun hsRepeat(c: HighSpeedCase, awbLock: Boolean): String? = try {
-        hsSession!!.setRepeatingBurst(hsRequests(c, awbLock, 0, null), hsCallback, handler); null
+    fun hsRepeat(c: HighSpeedCase, awbLock: Boolean): String? = hsRepeatPattern(c, listOf(c.frameDurationNs), awbLock)
+
+    /**
+     * Repeating burst that cycles through [frameDurationsNs], one high-speed
+     * batch (2 frames at 120 fps) per entry. Used to mix two of the camera's
+     * frame-duration steps so the average lands between them.
+     */
+    fun hsRepeatPattern(c: HighSpeedCase, frameDurationsNs: List<Long>, awbLock: Boolean): String? = try {
+        val list = frameDurationsNs.flatMap { hsRequests(c.copy(frameDurationNs = it), awbLock, 0, null) }
+        hsSession!!.setRepeatingBurst(list, hsCallback, handler); null
     } catch (e: Exception) { "setRepeatingBurst failed: ${e.javaClass.simpleName}: ${e.message}" }
 
     /**

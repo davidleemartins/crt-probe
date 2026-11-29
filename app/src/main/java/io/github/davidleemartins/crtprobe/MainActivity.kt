@@ -640,15 +640,22 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     }
 
     /**
-     * High-speed band calibration (Debug testing):
-     *  1. Switch to the fixed 120 fps high-speed mode at one frame per refresh,
-     *     exposure half a refresh so the band edges are sharp. Record it all.
-     *  2. Measure how fast the band drifts at frame duration f0 and at f0 + 20 µs.
-     *  3. Solve for the frame duration with zero drift; apply and re-measure twice.
-     *  4. Nudge test: one batch with frames 600 µs longer; measure the band jump
-     *     and compare with one frame (x1) or a whole 2-frame batch (x2).
-     *  5. Record 8 s with the calibrated timing at near-full exposure (the real
-     *     sync setting) and 5 s at half exposure (band visible, to check the lock).
+     * High-speed band calibration (Debug testing). Uses the CRT itself as the
+     * timing reference instead of the phone's clock.
+     *  1. Fixed 120 fps high-speed mode, one frame per refresh, exposure half a
+     *     refresh so the band edges are sharp. The whole calibration is recorded.
+     *  2. Sweep: run deliberately off-speed for 2 s so the band sweeps the whole
+     *     screen. Rows that were lit at some point are the screen; the band is then
+     *     only searched for inside it, so the static screen border can't be taken
+     *     for the band (the bug in 0.8.x).
+     *  3. Two-point: drift at f0 and f0 + 20 µs gives the sensitivity and the
+     *     zero-drift frame duration. Stops if the band doesn't respond.
+     *  4. The camera only offers frame durations in steps (~10 µs on the Fairphone 6):
+     *     find settings on both sides of zero drift and mix them in a repeating
+     *     20-batch pattern so the average drift is zero.
+     *  5. Park: nudge the band's edge to 30% down the screen and hold it for 5 s,
+     *     correcting with small nudges.
+     *  6. Record 8 s at the sync exposure with the mixed pattern.
      */
     private fun runHsBandSuite(next: (() -> Unit)? = null) {
         stepNext = next
@@ -667,22 +674,26 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         val nearFull = ns(t - 300_000)
         val f0 = ns(t)
         val delta = 20_000L
-        val nudgeNs = 600_000L
         val hint = orientationHint(cam)
         val ui = android.os.Handler(mainLooper)
         val log = StringBuilder()
         fun say(s: String) { log.appendLine(s); appendOutput(s) }
         fun after(ms: Long, block: () -> Unit) = ui.postDelayed({ if (busy && camera === cam) block() }, ms)
+        fun now() = android.os.SystemClock.uptimeMillis()
         var calibVideo: ResultsStore.VideoTarget? = null
-        var axis = -1
+        var axis = 0
+        var region: IntRange? = null
         var stopped = false
+        var pattern: List<Long> = listOf(f0)
+        val results = StringBuilder()
 
         setBusy(true)
         say("== High-speed band calibration at ${"%.3f".format(hz)} Hz (T = ${fmtUs(t)} µs) ==")
-        say("Aim at a bright full-screen picture (e.g. a white screen); the CRT should fill most of the preview.")
+        say("Aim at a bright full-screen picture (e.g. a white screen) with the whole CRT screen in view.")
         showProgress("Switching to high-speed mode…", 0.0, 0.05, 1500)
 
         fun finishReport() {
+            if (results.isNotEmpty()) say("Summary:\n$results")
             summary.appendLine(log)
             writeSummary()
             currentPlan?.let { applyPlan(it) }
@@ -703,42 +714,31 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             }
         }
 
-        /** Sample the preview every 50 ms for [durationMs]. */
-        fun sample(durationMs: Long, done: (List<BandTracker.Sample>) -> Unit) {
-            val out = ArrayList<BandTracker.Sample>()
-            val start = android.os.SystemClock.uptimeMillis()
-            var prevF = Double.NaN
-            var prevR = Double.NaN
+        /** Grab the preview every 50 ms for [durationMs]. */
+        fun collectBitmaps(durationMs: Long, each: (android.graphics.Bitmap) -> Unit, done: () -> Unit) {
+            val start = now()
             val tick = object : Runnable {
                 override fun run() {
                     if (!busy || camera !== cam || stopped) return
-                    val now = android.os.SystemClock.uptimeMillis()
                     val bmp = texture.getBitmap(640, 360)
-                    if (bmp != null) {
-                        if (axis < 0) {
-                            val (_, cRows) = previewProfile(bmp, 0)
-                            val (_, cCols) = previewProfile(bmp, 1)
-                            val eRows = BandTracker.findEdges(previewProfile(bmp, 0).first)
-                            val eCols = BandTracker.findEdges(previewProfile(bmp, 1).first)
-                            val rowsOk = eRows.falling.isFinite() || eRows.rising.isFinite()
-                            val colsOk = eCols.falling.isFinite() || eCols.rising.isFinite()
-                            axis = when {
-                                rowsOk && (!colsOk || cRows >= cCols) -> 0
-                                colsOk -> 1
-                                else -> -1
-                            }
-                        }
-                        if (axis >= 0) {
-                            val e = BandTracker.findEdges(previewProfile(bmp, axis).first, prevF, prevR)
-                            prevF = e.falling; prevR = e.rising
-                            out += BandTracker.Sample(now - start, e)
-                        }
-                        bmp.recycle()
-                    }
-                    if (now - start >= durationMs) done(out) else ui.postDelayed(this, 50)
+                    if (bmp != null) { each(bmp); bmp.recycle() }
+                    if (now() - start >= durationMs) done() else ui.postDelayed(this, 50)
                 }
             }
             ui.post(tick)
+        }
+
+        fun sample(durationMs: Long, done: (List<BandTracker.Sample>) -> Unit) {
+            val out = ArrayList<BandTracker.Sample>()
+            val start = now()
+            var prevF = Double.NaN
+            var prevR = Double.NaN
+            collectBitmaps(durationMs, { bmp ->
+                val e = BandTracker.findEdges(previewProfile(bmp, axis).first, prevF, prevR,
+                    region = region, span = 6, smoothRadius = 3)
+                prevF = e.falling; prevR = e.rising
+                out += BandTracker.Sample(now() - start, e)
+            }) { done(out) }
         }
 
         fun measure(label: String, durationMs: Long, done: (BandTracker.Slope) -> Unit) {
@@ -746,33 +746,52 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                 val s = BandTracker.slope(samples)
                 if (s == null) {
                     fail("couldn't follow the band during \"$label\" (${samples.count { it.edges.falling.isFinite() || it.edges.rising.isFinite() }}" +
-                        "/${samples.size} samples had an edge). Check the CRT shows a bright full screen and fills most of the preview.")
+                        "/${samples.size} samples had an edge).")
                 } else {
-                    say("  $label: drift %+.2f px/s (%s edge, %d samples over %.1f s, row %.0f)".format(
-                        s.pxPerSec, s.edge, s.points, s.spanSec, s.meanRow))
+                    say("  $label: drift %+.2f px/s (%s edge, %d samples, row %.0f)".format(s.pxPerSec, s.edge, s.points, s.meanRow))
                     done(s)
                 }
             }
         }
 
-        fun setTiming(fd: Long, exp: Long, then: () -> Unit) {
+        fun applyPattern(fds: List<Long>, exp: Long, then: () -> Unit) {
+            pattern = fds
             cam.post {
-                val err = cam.hsRepeat(case(fd, exp), awbLock = true)
+                val err = cam.hsRepeatPattern(case(fds[0], exp), fds, awbLock = true)
                 runOnUiThread { if (err != null) fail(err) else then() }
             }
         }
 
-        fun recordLocked(fd: Long, exp: Long, ms: Long, label: String, then: () -> Unit) {
-            val v = try { store.createVideo("hs-$label-%.3ffps-exp%dus".format(1e9 / fd, exp / 1000)) } catch (e: Exception) { null }
-            if (v == null) { fail("could not create a video file"); return }
-            say("Recording ${ms / 1000} s: $label (frame ${fmtUs(fd.toDouble())} µs, exposure ${fmtUs(exp.toDouble())} µs)…")
-            val (pa, pb) = if (label == "locked-sync") 0.64 to 0.86 else 0.86 to 0.98
-            showProgress("Recording ${ms / 1000} s clip ($label)…", pa, pb, ms + 500)
+        fun setTiming(fd: Long, exp: Long, then: () -> Unit) = applyPattern(listOf(fd), exp, then)
+
+        /** Position of the band edge (rising preferred) from a short sample, or null. */
+        fun edgePosition(samples: List<BandTracker.Sample>): Pair<String, Double>? {
+            val r = samples.map { it.edges.rising }.filter { it.isFinite() }
+            val f = samples.map { it.edges.falling }.filter { it.isFinite() }
+            return when {
+                r.size >= 4 && r.size >= f.size -> "rising" to r.average()
+                f.size >= 4 -> "falling" to f.average()
+                else -> null
+            }
+        }
+
+        fun nudge(perFrameNs: Long, then: (String?) -> Unit) {
             cam.post {
-                val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, 20_000_000, hint) ?: cam.hsRepeat(case(fd, exp), awbLock = true)
+                val err = cam.hsNudge(case(pattern[0], half), awbLock = true, extraNs = perFrameNs)
+                runOnUiThread { then(err) }
+            }
+        }
+
+        fun recordSync(then: () -> Unit) {
+            val v = try { store.createVideo("hs-locked-sync-%.3fHz-exp%dus".format(hz, nearFull / 1000)) } catch (e: Exception) { null }
+            if (v == null) { fail("could not create a video file"); return }
+            say("Recording 8 s with the mixed pattern at the sync exposure (${fmtUs(nearFull.toDouble())} µs)…")
+            showProgress("Recording 8 s sync clip…", 0.80, 0.98, 8500)
+            cam.post {
+                val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, 20_000_000, hint)
+                    ?: cam.hsRepeatPattern(case(pattern[0], nearFull), pattern, awbLock = true)
                 runOnUiThread {
-                    if (err != null) { store.finishVideo(v, keep = false); fail(err); return@runOnUiThread }
-                    after(ms) {
+                    if (err != null) { store.finishVideo(v, keep = false); fail(err) } else after(8000) {
                         cam.post {
                             cam.hsStopRecorder { ok ->
                                 runOnUiThread {
@@ -787,7 +806,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             }
         }
 
-        fun finishAll(fdFinal: Long) {
+        fun finishAll() {
             showProgress("Saving results…", 0.98, 1.0, 800)
             cam.post {
                 val frames = cam.hsFramesSnapshot()
@@ -795,8 +814,6 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                     runOnUiThread {
                         if (err != null) say("Note: $err")
                         if (frames.isNotEmpty()) saveText("frames-hs-band-calibration.csv", store.framesCsv(frames), "text/csv")
-                        say("Calibrated frame duration: ${fmtUs(fdFinal.toDouble())} µs " +
-                            "(%.4f fps by the phone's clock; entered %.3f Hz).".format(1e9 / fdFinal, hz))
                         say("High-speed band calibration finished.")
                         finishReport()
                     }
@@ -804,9 +821,8 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             }
         }
 
-        /** End the calibration clip, then record the two locked clips. */
-        fun stopCalibClip(fdFinal: Long) {
-            showProgress("Saving calibration clip…", 0.62, 0.64, 600)
+        fun stopCalibClip() {
+            showProgress("Saving calibration clip…", 0.78, 0.80, 600)
             cam.post {
                 cam.hsStopRecorder { ok ->
                     runOnUiThread {
@@ -815,78 +831,153 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                             if (ok) say("  saved Movies/crt-probe/${it.displayName}")
                         }
                         calibVideo = null
-                        recordLocked(fdFinal, nearFull, 8000, "locked-sync") {
-                            recordLocked(fdFinal, half, 5000, "locked-halfexp") { finishAll(fdFinal) }
-                        }
+                        recordSync { finishAll() }
                     }
                 }
             }
         }
 
-        fun nudgeTest(fdFinal: Long, g: Double, drift: Double) {
-            say("Nudge test: one batch with frames +${fmtUs(nudgeNs.toDouble())} µs longer…")
-            showProgress("Nudge test…", 0.54, 0.62, 2400)
-            sample(800) { before ->
-                val (edgeB, r0) = BandTracker.meanRow(before)
-                cam.post {
-                    val err = cam.hsNudge(case(fdFinal, half), awbLock = true, extraNs = nudgeNs)
-                    runOnUiThread {
-                        if (err != null) { say("  nudge failed: $err"); stopCalibClip(fdFinal); return@runOnUiThread }
-                        after(700) {
-                            sample(800) { afterS ->
-                                val (edgeA, r1) = BandTracker.meanRow(afterS)
-                                // Remove the remaining slow drift over the ~1.5 s between the two averages.
-                                val jump = r1 - r0 - drift * 1.5
-                                val one = g * nudgeNs / 1000.0
-                                say("  band moved %+.1f px (%s → %s edge); one frame of +%.0f µs should move it %+.1f px".format(
-                                    jump, edgeB, edgeA, nudgeNs / 1000.0, one))
-                                if (one != 0.0 && jump.isFinite()) {
-                                    val ratio = jump / one
-                                    say("  ratio %.2f → %s".format(ratio, when {
-                                        kotlin.math.abs(ratio - 1) < 0.35 -> "the nudge applied to ONE frame"
-                                        kotlin.math.abs(ratio - 2) < 0.5 -> "the nudge applied to a whole 2-frame batch (still usable for parking)"
-                                        kotlin.math.abs(ratio) < 0.3 -> "the nudge had no visible effect"
-                                        else -> "unclear; see the calibration clip"
-                                    }))
-                                }
-                                stopCalibClip(fdFinal)
-                            }
+        /** Keep the edge at [target] for [durationMs], nudging when it strays more than 4 px. */
+        fun hold(g: Double, target: Double, durationMs: Long, then: () -> Unit) {
+            showProgress("Holding the band in place (5 s)…", 0.66, 0.78, durationMs + 600)
+            val start = now()
+            var maxErr = 0.0
+            var corrections = 0
+            fun loop() {
+                if (now() - start >= durationMs) {
+                    say("  held for ${durationMs / 1000} s: largest error %.1f px, %d correction(s)".format(maxErr, corrections))
+                    results.appendLine("  Parking: held within %.1f px for %d s with %d correction(s)".format(maxErr, durationMs / 1000, corrections))
+                    then(); return
+                }
+                sample(500) { s ->
+                    val p = edgePosition(s)
+                    if (p == null) { say("  hold: lost the band edge"); then(); return@sample }
+                    val err = p.second - target
+                    maxErr = kotlin.math.max(maxErr, kotlin.math.abs(err))
+                    if (kotlin.math.abs(err) > 4.0) {
+                        corrections++
+                        val shiftUs = BandTracker.parkShiftUs(p.second, target, g, t / 1000.0)
+                        nudge((shiftUs * 1000 / 2).roundToLong()) { e ->
+                            if (e != null) { say("  nudge failed: $e"); then() } else after(500) { loop() }
                         }
+                    } else after(300) { loop() }
+                }
+            }
+            loop()
+        }
+
+        /** Nudge the band edge to 30% down the screen. */
+        fun park(g: Double, then: () -> Unit) {
+            val reg = region!!
+            val target = reg.first + 0.3 * (reg.last - reg.first)
+            showProgress("Parking the band…", 0.58, 0.66, 4000)
+            var tries = 0
+            fun step() {
+                sample(600) { s ->
+                    val p = edgePosition(s)
+                    if (p == null) {
+                        say("  park: lost the band edge")
+                        results.appendLine("  Parking: lost the band edge")
+                        then(); return@sample
+                    }
+                    val err = p.second - target
+                    say("  park: ${p.first} edge at %.1f, target %.1f (error %+.1f px)".format(p.second, target, err))
+                    if (kotlin.math.abs(err) <= 3.0 || tries >= 4) {
+                        results.appendLine("  Parking: reached %+.1f px from target after %d nudge(s)".format(err, tries))
+                        hold(g, target, 5000, then)
+                    } else {
+                        tries++
+                        val shiftUs = BandTracker.parkShiftUs(p.second, target, g, t / 1000.0)
+                        // A nudge stretches (or shortens) both frames of one 2-frame batch.
+                        val perFrame = (shiftUs * 1000 / 2).roundToLong()
+                        say("  nudge: %+.0f µs per frame for one batch".format(perFrame / 1000.0))
+                        nudge(perFrame) { e -> if (e != null) { say("  nudge failed: $e"); then() } else after(600) { step() } }
                     }
                 }
             }
+            step()
         }
 
-        fun calibrate() {
-            showProgress("Measuring band drift (1 of 4)…", 0.10, 0.20, 2600)
-            measure("frame ${fmtUs(f0.toDouble())} µs", 2500) { s0 ->
-                showProgress("Measuring band drift (2 of 4)…", 0.20, 0.30, 3000)
-                setTiming(f0 + delta, half) {
+        /** Mix two camera steps so the average drift is zero, then verify. */
+        fun mix(g: Double, fStar: Double) {
+            val offsets = listOf(6_000L, 12_000L, 24_000L)
+            fun verify(fds: List<Long>) {
+                showProgress("Checking the mixed timing…", 0.50, 0.58, 3600)
+                applyPattern(fds, half) {
                     after(500) {
-                        measure("frame ${fmtUs((f0 + delta).toDouble())} µs", 2500) { s1 ->
-                            val fStar = BandTracker.zeroDriftFrameDuration(f0, s0.pxPerSec, delta, s1.pxPerSec)
-                            val g = BandTracker.pxPerMicrosecond(s0.pxPerSec, s1.pxPerSec, delta, hz)
-                            if (!fStar.isFinite() || kotlin.math.abs(fStar - f0) > 300_000) {
-                                fail("the drift didn't respond to the timing change as expected " +
-                                    "(%+.2f vs %+.2f px/s).".format(s0.pxPerSec, s1.pxPerSec)); return@measure
-                            }
-                            say("  sensitivity %.4f px per µs of phase; zero-drift frame %s µs".format(g, fmtUs(fStar)))
-                            val f1 = fStar.roundToLong()
-                            showProgress("Measuring band drift (3 of 4)…", 0.30, 0.42, 3500)
-                            setTiming(f1, half) {
-                                after(500) {
-                                    measure("calibrated frame ${fmtUs(f1.toDouble())} µs", 3000) { sA ->
-                                        val f2 = (f1 - sA.pxPerSec * delta / (s1.pxPerSec - s0.pxPerSec)).roundToLong()
-                                        showProgress("Measuring band drift (4 of 4)…", 0.42, 0.54, 3500)
-                                        setTiming(f2, half) {
-                                            after(500) {
-                                                measure("refined frame ${fmtUs(f2.toDouble())} µs", 3000) { sB ->
-                                                    val cycle = if (sB.pxPerSec != 0.0) 320.0 / kotlin.math.abs(sB.pxPerSec) else Double.POSITIVE_INFINITY
-                                                    say("  remaining drift %+.2f px/s → band crosses the screen about every %s".format(
-                                                        sB.pxPerSec, fmtSeconds(cycle)))
-                                                    nudgeTest(f2, g, sB.pxPerSec)
-                                                }
+                        measure("final timing", 3000) { s ->
+                            val cycle = if (s.pxPerSec != 0.0 && region != null)
+                                (region!!.last - region!!.first) / kotlin.math.abs(s.pxPerSec) else Double.POSITIVE_INFINITY
+                            val desc = if (fds.toSet().size > 1)
+                                "${fds.count { it == fds.maxOrNull() }}/${fds.size} batches at ${fmtUs(fds.maxOrNull()!!.toDouble())} µs, rest at ${fmtUs(fds.minOrNull()!!.toDouble())} µs"
+                            else "${fmtUs(fds[0].toDouble())} µs every frame"
+                            results.appendLine("  Timing: $desc")
+                            results.appendLine("  Remaining drift: %+.2f px/s (band would cross the screen about every %s)".format(s.pxPerSec, fmtSeconds(cycle)))
+                            say("  remaining drift %+.2f px/s → about %s per trip across the screen".format(s.pxPerSec, fmtSeconds(cycle)))
+                            park(g) { stopCalibClip() }
+                        }
+                    }
+                }
+            }
+            fun attempt(i: Int) {
+                if (i >= offsets.size) { fail("couldn't find camera settings on both sides of zero drift"); return }
+                val fA = (fStar - offsets[i]).roundToLong()
+                val fB = (fStar + offsets[i]).roundToLong()
+                showProgress("Finding the camera's timing steps…", 0.38 + i * 0.04, 0.42 + i * 0.04, 5200)
+                setTiming(fA, half) {
+                    after(400) {
+                        measure("frame ${fmtUs(fA.toDouble())} µs", 2000) { sA ->
+                            if (kotlin.math.abs(sA.pxPerSec) < 0.8) {
+                                say("  already within 0.8 px/s; no mixing needed")
+                                verify(listOf(fA))
+                            } else setTiming(fB, half) {
+                                after(400) {
+                                    measure("frame ${fmtUs(fB.toDouble())} µs", 2000) { sB ->
+                                        when {
+                                            kotlin.math.abs(sB.pxPerSec) < 0.8 -> verify(listOf(fB))
+                                            sA.pxPerSec * sB.pxPerSec > 0 -> { say("  both settings drift the same way; widening"); attempt(i + 1) }
+                                            else -> {
+                                                val x = BandTracker.ditherFraction(sA.pxPerSec, sB.pxPerSec)
+                                                val n = 20
+                                                val countB = (x * n).roundToInt()
+                                                val fds = BandTracker.spread(countB, n).map { if (it) fB else fA }
+                                                val expected = sA.pxPerSec * (n - countB) / n + sB.pxPerSec * countB / n
+                                                say("  mixing: $countB of $n batches at ${fmtUs(fB.toDouble())} µs, the rest at ${fmtUs(fA.toDouble())} µs (expected %+.2f px/s)".format(expected))
+                                                verify(fds)
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            attempt(0)
+        }
+
+        fun twoPoint() {
+            showProgress("Measuring band drift (1 of 2)…", 0.18, 0.28, 3000)
+            setTiming(f0, half) {
+                after(400) {
+                    measure("frame ${fmtUs(f0.toDouble())} µs", 2500) { s0 ->
+                        showProgress("Measuring band drift (2 of 2)…", 0.28, 0.38, 3000)
+                        setTiming(f0 + delta, half) {
+                            after(400) {
+                                measure("frame ${fmtUs((f0 + delta).toDouble())} µs", 2500) { s1 ->
+                                    val ds = s1.pxPerSec - s0.pxPerSec
+                                    if (kotlin.math.abs(ds) < 8.0) {
+                                        fail("the band didn't respond to a 20 µs timing change (%+.1f → %+.1f px/s). Check that the whole CRT screen is in view and bright.".format(s0.pxPerSec, s1.pxPerSec))
+                                    } else {
+                                        val g = BandTracker.pxPerMicrosecond(s0.pxPerSec, s1.pxPerSec, delta, hz)
+                                        val fStar = BandTracker.zeroDriftFrameDuration(f0, s0.pxPerSec, delta, s1.pxPerSec)
+                                        if (!fStar.isFinite() || kotlin.math.abs(fStar - f0) > 300_000) {
+                                            fail("zero-drift timing came out implausible (${fmtUs(fStar)} µs)")
+                                        } else {
+                                            say("  sensitivity %.4f px per µs; zero drift at %s µs (%.4f fps by the phone's clock)".format(g, fmtUs(fStar), 1e9 / fStar))
+                                            results.appendLine("  Zero drift at ${fmtUs(fStar)} µs per frame (%.4f fps by the phone's clock; entered %.3f Hz)".format(1e9 / fStar, hz))
+                                            results.appendLine("  Sensitivity: %.4f px per µs of phase".format(g))
+                                            mix(g, fStar)
                                         }
                                     }
                                 }
@@ -897,7 +988,41 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             }
         }
 
-        // Start: open the high-speed session, record the whole calibration.
+        /** Run off-speed for 2 s so the band sweeps the screen; the lit rows are the screen. */
+        fun sweep() {
+            showProgress("Finding the CRT screen…", 0.10, 0.18, 2400)
+            setTiming(f0 + 100_000, half) {
+                after(300) {
+                    var maxR: FloatArray? = null; var minR: FloatArray? = null
+                    var maxC: FloatArray? = null; var minC: FloatArray? = null
+                    fun upd(acc: FloatArray?, p: FloatArray, hi: Boolean): FloatArray =
+                        if (acc == null) p.copyOf() else FloatArray(p.size) { i -> if (hi) kotlin.math.max(acc[i], p[i]) else kotlin.math.min(acc[i], p[i]) }
+                    collectBitmaps(2000, { bmp ->
+                        val r = previewProfile(bmp, 0).first
+                        val c = previewProfile(bmp, 1).first
+                        maxR = upd(maxR, r, true); minR = upd(minR, r, false)
+                        maxC = upd(maxC, c, true); minC = upd(minC, c, false)
+                    }) {
+                        val mr = maxR; val nr = minR; val mc = maxC; val nc = minC
+                        if (mr == null || nr == null || mc == null || nc == null) { fail("no preview frames"); return@collectBitmaps }
+                        // The band runs along rows normally; pick the direction that changed the most.
+                        val vR = mr.indices.map { (mr[it] - nr[it]).toDouble() }.average()
+                        val vC = mc.indices.map { (mc[it] - nc[it]).toDouble() }.average()
+                        axis = if (vR >= vC) 0 else 1
+                        val maxP = if (axis == 0) mr else mc
+                        region = BandTracker.screenRegion(maxP)
+                        if (region == null) {
+                            fail("couldn't find the CRT screen during the sweep. The screen should be bright and fill a good part of the preview.")
+                        } else {
+                            say("  screen found: ${if (axis == 0) "rows" else "columns"} ${region!!.first}-${region!!.last} of ${maxP.size}")
+                            twoPoint()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Start: open the high-speed session and record the whole calibration.
         cam.post {
             collector = null
             cam.openHighSpeed(onReady = {
@@ -910,15 +1035,13 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                         val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, 12_000_000, hint) ?: cam.hsRepeat(case(f0, half), awbLock = false)
                         runOnUiThread {
                             if (err != null) { fail(err); return@runOnUiThread }
-                            // Let white balance settle, then lock it.
-                            after(1200) { setTiming(f0, half) { after(600) { calibrate() } } }
+                            after(1200) { setTiming(f0, half) { after(500) { sweep() } } }
                         }
                     }
                 }
             }, onError = { msg -> runOnUiThread { say("Stopped: $msg"); finishReport() } })
         }
     }
-
 
     // ---- High-speed experiment ----
 
