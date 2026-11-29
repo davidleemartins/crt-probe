@@ -382,6 +382,8 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
         val exposureNs: Long,
         val frameDurationNs: Long,
         val iso: Int,
+        /** Manual focus in diopters; null leaves autofocus on. */
+        val focusDiopters: Float? = null,
     )
 
     data class HighSpeedResult(val case: HighSpeedCase, val frames: List<FrameRecord>, val error: String?)
@@ -492,6 +494,10 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
                     set(CaptureRequest.SENSOR_FRAME_DURATION, c.frameDurationNs)
                     set(CaptureRequest.SENSOR_SENSITIVITY, c.iso)
                 }
+                c.focusDiopters?.let {
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, it)
+                }
             }
             val list = hs.createHighSpeedRequestList(builder.build())
             hs.setRepeatingBurst(list, cb, handler)
@@ -509,6 +515,154 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
                 next()
             }
         }, 30_000)
+    }
+
+    // ---- Live high-speed session (band calibration) ----
+    //
+    // One high-speed session with preview + recorder kept open while the
+    // activity measures the band on screen and adjusts the timing. Every request
+    // targets both surfaces, so a recorder must be running whenever frames are
+    // requested (the calibration itself is recorded, which also documents it).
+
+    private var hsSession: CameraConstrainedHighSpeedCaptureSession? = null
+    private var hsRecorder: MediaRecorder? = null
+    private val hsFrames = ArrayList<FrameRecord>()
+    @Volatile var hsFrameCount = 0
+        private set
+
+    private val hsCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            hsFrameCount++
+            if (hsFrames.size < 20_000) {
+                hsFrames += FrameRecord(
+                    result.frameNumber, ts,
+                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                    result.get(CaptureResult.SENSOR_FRAME_DURATION),
+                    result.get(CaptureResult.SENSOR_SENSITIVITY),
+                    result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
+                    request.tag as? String,
+                )
+            }
+        }
+    }
+
+    /** Frame reports collected since [openHighSpeed] (copy; call on the camera thread). */
+    fun hsFramesSnapshot(): List<FrameRecord> = ArrayList(hsFrames)
+
+    /** Must be called on the camera thread. Callbacks run on the camera thread. */
+    fun openHighSpeed(onReady: () -> Unit, onError: (String) -> Unit) {
+        val d = device ?: return onError("camera not open")
+        if (isRecording) return onError("stop recording first")
+        hsFrames.clear(); hsFrameCount = 0
+        val regular = session
+        session = null
+        try { regular?.close() } catch (_: Exception) {}
+        pinPreviewBufferSize()
+        val outputs = listOf(OutputConfiguration(previewSurface!!), OutputConfiguration(recorderSurface!!))
+        val config = SessionConfiguration(
+            SessionConfiguration.SESSION_HIGH_SPEED, outputs, executor!!,
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    val hs = s as? CameraConstrainedHighSpeedCaptureSession
+                    if (hs == null) {
+                        s.close(); createSession(d) { onError("not a high-speed session") }; return
+                    }
+                    hsSession = hs
+                    onReady()
+                }
+
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    createSession(d) { onError("high-speed session configuration failed") }
+                }
+            })
+        try {
+            d.createCaptureSession(config)
+        } catch (e: Exception) {
+            createSession(d) { onError("could not create high-speed session: ${e.message}") }
+        }
+    }
+
+    /** Start a high-frame-rate recorder on the persistent surface. Returns an error or null. */
+    fun hsStartRecorder(fd: FileDescriptor, fps: Int, bitrate: Int, orientationHint: Int): String? {
+        if (hsRecorder != null) return "recorder already running"
+        val r = newRecorder()
+        return try {
+            r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            r.setVideoSize(streamSize.width, streamSize.height)
+            r.setVideoFrameRate(fps)
+            r.setCaptureRate(fps.toDouble())
+            r.setVideoEncodingBitRate(bitrate)
+            r.setOrientationHint(orientationHint)
+            r.setInputSurface(recorderSurface!!)
+            r.setOutputFile(fd)
+            r.prepare()
+            r.start()
+            hsRecorder = r
+            null
+        } catch (e: Exception) {
+            r.release()
+            "recorder setup failed: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    private fun hsRequests(c: HighSpeedCase, awbLock: Boolean, extraNs: Long, tag: String?): List<CaptureRequest> {
+        val hs = hsSession ?: error("no high-speed session")
+        val b = device!!.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            addTarget(previewSurface!!)
+            addTarget(recorderSurface!!)
+            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, c.fpsRange)
+            set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AWB_LOCK, awbLock)
+            set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            set(CaptureRequest.SENSOR_EXPOSURE_TIME, c.exposureNs)
+            set(CaptureRequest.SENSOR_FRAME_DURATION, c.frameDurationNs + extraNs)
+            set(CaptureRequest.SENSOR_SENSITIVITY, c.iso)
+            c.focusDiopters?.let {
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                set(CaptureRequest.LENS_FOCUS_DISTANCE, it)
+            }
+            if (tag != null) setTag(tag)
+        }
+        return hs.createHighSpeedRequestList(b.build())
+    }
+
+    /** Replace the repeating burst. Returns an error or null. Camera thread. */
+    fun hsRepeat(c: HighSpeedCase, awbLock: Boolean): String? = try {
+        hsSession!!.setRepeatingBurst(hsRequests(c, awbLock, 0, null), hsCallback, handler); null
+    } catch (e: Exception) { "setRepeatingBurst failed: ${e.javaClass.simpleName}: ${e.message}" }
+
+    /**
+     * Send ONE extra burst (one batch of frames) with longer frames, then the
+     * repeating burst continues. Returns an error or null. Camera thread.
+     */
+    fun hsNudge(c: HighSpeedCase, awbLock: Boolean, extraNs: Long): String? = try {
+        hsSession!!.captureBurst(hsRequests(c, awbLock, extraNs, Timing.NUDGE_TAG), hsCallback, handler); null
+    } catch (e: Exception) { "captureBurst failed: ${e.javaClass.simpleName}: ${e.message}" }
+
+    /** Stop requesting frames, let them drain, stop the recorder. [done] on camera thread. */
+    fun hsStopRecorder(done: (Boolean) -> Unit) {
+        try { hsSession?.stopRepeating() } catch (_: Exception) {}
+        handler?.postDelayed({
+            val r = hsRecorder
+            hsRecorder = null
+            val ok = if (r == null) false else try { r.stop(); true } catch (e: RuntimeException) { false } finally { r.release() }
+            done(ok)
+        }, 400)
+    }
+
+    /** Leave high-speed mode and rebuild the normal session. [done] on camera thread. */
+    fun closeHighSpeed(done: (String?) -> Unit) {
+        val d = device
+        try { hsSession?.stopRepeating() } catch (_: Exception) {}
+        hsRecorder?.let { r -> try { r.stop() } catch (_: Exception) {}; r.release() }
+        hsRecorder = null
+        try { hsSession?.close() } catch (_: Exception) {}
+        hsSession = null
+        if (d == null) done("camera closed") else createSession(d) { done(null) }
     }
 
     // ---- High-speed RECORDING experiment ----
@@ -661,6 +815,10 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
                     set(CaptureRequest.SENSOR_FRAME_DURATION, c.frameDurationNs)
                     set(CaptureRequest.SENSOR_SENSITIVITY, c.iso)
                 }
+                c.focusDiopters?.let {
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, it)
+                }
             }
             hs.setRepeatingBurst(hs.createHighSpeedRequestList(builder.build()), cb, handler)
         } catch (e: Exception) {
@@ -695,6 +853,10 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
         val t = thread
         h.post {
             try { recorder?.let { if (isRecording) it.stop() } } catch (_: Exception) {}
+            hsRecorder?.let { r -> try { r.stop() } catch (_: Exception) {}; r.release() }
+            hsRecorder = null
+            try { hsSession?.close() } catch (_: Exception) {}
+            hsSession = null
             recorder?.release(); recorder = null; isRecording = false
             try { session?.close() } catch (_: Exception) {}
             session = null

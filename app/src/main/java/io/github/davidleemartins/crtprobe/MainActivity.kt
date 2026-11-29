@@ -591,37 +591,320 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     }
 
     /**
-     * Debug testing: runs the current diagnostic steps back to back.
-     *  1. Calibrate lock at 59.94 Hz (checks the fixed fine-tuning step).
-     *  2. High-speed recording test at 60.15 Hz: does the sensor really run at
-     *     the requested rate in 120 fps mode? Records four 5 s clips.
-     * The field values are restored afterwards. Takes about 1.5 minutes.
+     * Debug testing: the current diagnostic step.
+     * High-speed band calibration at the entered refresh rate (default 60.10),
+     * including the nudge test and two locked recordings. About 40 seconds.
      */
     private fun runDebugSuite() {
-        val savedRefresh = refreshField.text.toString()
-        val savedK = kField.text.toString()
+        val hz = refreshField.text.toString().trim().toDoubleOrNull()
+        if (hz == null || hz < 40 || hz > 120) refreshField.setText("60.10")
+        kField.setText("")
         setBusy(true)
-        appendOutput("==== Debug testing: 2 steps, about 1.5 minutes. Keep the phone still. ====")
-
-        fun finish() {
-            refreshField.setText(savedRefresh)
-            kField.setText(savedK)
-            appendOutput("==== Debug testing finished. Pull Download/crt-probe/${store.sessionName}/summary.txt ====")
+        appendOutput("==== Debug testing: high-speed band calibration, about 40 s. Keep the phone still. ====")
+        summary.appendLine("==== Debug testing started ====")
+        runHsBandSuite(next = {
+            appendOutput("==== Debug testing finished. Pull Download/crt-probe/${store.sessionName}/ and Movies/crt-probe/ ====")
             summary.appendLine("==== Debug testing finished ====")
             writeSummary()
-            applyFromFields()
             setBusy(false)
-        }
-        fun step2() {
-            appendOutput("---- Step 2/2: high-speed recording test at 60.15 Hz ----")
-            refreshField.setText("60.15"); kField.setText("")
-            runHighSpeedRecordingTest(next = ::finish)
-        }
-        appendOutput("---- Step 1/2: calibrate lock at 59.94 Hz ----")
-        summary.appendLine("==== Debug testing started ====")
-        refreshField.setText("59.94"); kField.setText("")
-        runCalibration(next = ::step2)
+        })
     }
+
+    // ---- High-speed band calibration (uses the CRT itself as the reference) ----
+
+    /**
+     * Brightness profile of the preview across the band. The band edges are
+     * horizontal lines on the CRT; if the preview bitmap happens to come back
+     * rotated, they show up as vertical lines instead, so both directions are
+     * measured and the stronger one is used (and kept for the whole run).
+     */
+    private fun previewProfile(bmp: android.graphics.Bitmap, axis: Int): Pair<FloatArray, Double> {
+        val w = bmp.width
+        val h = bmp.height
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        fun lum(c: Int) = 0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)
+        return if (axis == 0) {
+            // Rows, averaged over the middle 30% of columns.
+            val x0 = (w * 0.35).toInt(); val x1 = (w * 0.65).toInt()
+            val prof = FloatArray(h) { y -> var s = 0f; var n = 0; var x = x0; while (x < x1) { s += lum(px[y * w + x]); n++; x += 2 }; s / n }
+            prof to (prof.maxOrNull()!! - prof.minOrNull()!!).toDouble()
+        } else {
+            val y0 = (h * 0.35).toInt(); val y1 = (h * 0.65).toInt()
+            val prof = FloatArray(w) { x -> var s = 0f; var n = 0; var y = y0; while (y < y1) { s += lum(px[y * w + x]); n++; y += 2 }; s / n }
+            prof to (prof.maxOrNull()!! - prof.minOrNull()!!).toDouble()
+        }
+    }
+
+    /**
+     * High-speed band calibration (Debug testing):
+     *  1. Switch to the fixed 120 fps high-speed mode at one frame per refresh,
+     *     exposure half a refresh so the band edges are sharp. Record it all.
+     *  2. Measure how fast the band drifts at frame duration f0 and at f0 + 20 µs.
+     *  3. Solve for the frame duration with zero drift; apply and re-measure twice.
+     *  4. Nudge test: one batch with frames 600 µs longer; measure the band jump
+     *     and compare with one frame (x1) or a whole 2-frame batch (x2).
+     *  5. Record 8 s with the calibrated timing at near-full exposure (the real
+     *     sync setting) and 5 s at half exposure (band visible, to check the lock).
+     */
+    private fun runHsBandSuite(next: (() -> Unit)? = null) {
+        stepNext = next
+        val cam = camera ?: return endStep()
+        val hz = refreshField.text.toString().trim().toDoubleOrNull()
+        if (hz == null || hz < 40 || hz > 120) {
+            appendOutput("Enter the CRT refresh rate (40-120 Hz) first.")
+            return endStep()
+        }
+        val t = 1e9 / hz
+        fun ns(x: Double) = x.roundToLong()
+        val iso = progressToIso(isoBar.progress)
+        val focus = if (minFocusDiopters > 0f) progressToFocus(focusBar.progress) else null
+        fun case(fd: Long, exp: Long) = ProbeCamera.HighSpeedCase("", Range(120, 120), true, exp, fd, iso, focus)
+        val half = ns(t / 2)
+        val nearFull = ns(t - 300_000)
+        val f0 = ns(t)
+        val delta = 20_000L
+        val nudgeNs = 600_000L
+        val hint = orientationHint(cam)
+        val ui = android.os.Handler(mainLooper)
+        val log = StringBuilder()
+        fun say(s: String) { log.appendLine(s); appendOutput(s) }
+        fun after(ms: Long, block: () -> Unit) = ui.postDelayed({ if (busy && camera === cam) block() }, ms)
+        var calibVideo: ResultsStore.VideoTarget? = null
+        var axis = -1
+        var stopped = false
+
+        setBusy(true)
+        say("== High-speed band calibration at ${"%.3f".format(hz)} Hz (T = ${fmtUs(t)} µs) ==")
+        say("Aim at a bright full-screen picture (e.g. a white screen); the CRT should fill most of the preview.")
+
+        fun finishReport() {
+            summary.appendLine(log)
+            writeSummary()
+            currentPlan?.let { applyPlan(it) }
+            endStep()
+        }
+
+        fun fail(msg: String) {
+            if (stopped) return
+            stopped = true
+            say("Stopped: $msg")
+            cam.post {
+                cam.closeHighSpeed { _ ->
+                    runOnUiThread {
+                        calibVideo?.let { store.finishVideo(it, keep = true) }
+                        finishReport()
+                    }
+                }
+            }
+        }
+
+        /** Sample the preview every 50 ms for [durationMs]. */
+        fun sample(durationMs: Long, done: (List<BandTracker.Sample>) -> Unit) {
+            val out = ArrayList<BandTracker.Sample>()
+            val start = android.os.SystemClock.uptimeMillis()
+            var prevF = Double.NaN
+            var prevR = Double.NaN
+            val tick = object : Runnable {
+                override fun run() {
+                    if (!busy || camera !== cam || stopped) return
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val bmp = texture.getBitmap(640, 360)
+                    if (bmp != null) {
+                        if (axis < 0) {
+                            val (_, cRows) = previewProfile(bmp, 0)
+                            val (_, cCols) = previewProfile(bmp, 1)
+                            val eRows = BandTracker.findEdges(previewProfile(bmp, 0).first)
+                            val eCols = BandTracker.findEdges(previewProfile(bmp, 1).first)
+                            val rowsOk = eRows.falling.isFinite() || eRows.rising.isFinite()
+                            val colsOk = eCols.falling.isFinite() || eCols.rising.isFinite()
+                            axis = when {
+                                rowsOk && (!colsOk || cRows >= cCols) -> 0
+                                colsOk -> 1
+                                else -> -1
+                            }
+                        }
+                        if (axis >= 0) {
+                            val e = BandTracker.findEdges(previewProfile(bmp, axis).first, prevF, prevR)
+                            prevF = e.falling; prevR = e.rising
+                            out += BandTracker.Sample(now - start, e)
+                        }
+                        bmp.recycle()
+                    }
+                    if (now - start >= durationMs) done(out) else ui.postDelayed(this, 50)
+                }
+            }
+            ui.post(tick)
+        }
+
+        fun measure(label: String, durationMs: Long, done: (BandTracker.Slope) -> Unit) {
+            sample(durationMs) { samples ->
+                val s = BandTracker.slope(samples)
+                if (s == null) {
+                    fail("couldn't follow the band during \"$label\" (${samples.count { it.edges.falling.isFinite() || it.edges.rising.isFinite() }}" +
+                        "/${samples.size} samples had an edge). Check the CRT shows a bright full screen and fills most of the preview.")
+                } else {
+                    say("  $label: drift %+.2f px/s (%s edge, %d samples over %.1f s, row %.0f)".format(
+                        s.pxPerSec, s.edge, s.points, s.spanSec, s.meanRow))
+                    done(s)
+                }
+            }
+        }
+
+        fun setTiming(fd: Long, exp: Long, then: () -> Unit) {
+            cam.post {
+                val err = cam.hsRepeat(case(fd, exp), awbLock = true)
+                runOnUiThread { if (err != null) fail(err) else then() }
+            }
+        }
+
+        fun recordLocked(fd: Long, exp: Long, ms: Long, label: String, then: () -> Unit) {
+            val v = try { store.createVideo("hs-$label-%.3ffps-exp%dus".format(1e9 / fd, exp / 1000)) } catch (e: Exception) { null }
+            if (v == null) { fail("could not create a video file"); return }
+            say("Recording ${ms / 1000} s: $label (frame ${fmtUs(fd.toDouble())} µs, exposure ${fmtUs(exp.toDouble())} µs)…")
+            cam.post {
+                val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, 20_000_000, hint) ?: cam.hsRepeat(case(fd, exp), awbLock = true)
+                runOnUiThread {
+                    if (err != null) { store.finishVideo(v, keep = false); fail(err); return@runOnUiThread }
+                    after(ms) {
+                        cam.post {
+                            cam.hsStopRecorder { ok ->
+                                runOnUiThread {
+                                    store.finishVideo(v, keep = ok)
+                                    say(if (ok) "  saved Movies/crt-probe/${v.displayName}" else "  recording failed")
+                                    then()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun finishAll(fdFinal: Long) {
+            cam.post {
+                val frames = cam.hsFramesSnapshot()
+                cam.closeHighSpeed { err ->
+                    runOnUiThread {
+                        if (err != null) say("Note: $err")
+                        if (frames.isNotEmpty()) saveText("frames-hs-band-calibration.csv", store.framesCsv(frames), "text/csv")
+                        say("Calibrated frame duration: ${fmtUs(fdFinal.toDouble())} µs " +
+                            "(%.4f fps by the phone's clock; entered %.3f Hz).".format(1e9 / fdFinal, hz))
+                        say("High-speed band calibration finished.")
+                        finishReport()
+                    }
+                }
+            }
+        }
+
+        /** End the calibration clip, then record the two locked clips. */
+        fun stopCalibClip(fdFinal: Long) {
+            cam.post {
+                cam.hsStopRecorder { ok ->
+                    runOnUiThread {
+                        calibVideo?.let {
+                            store.finishVideo(it, keep = ok)
+                            if (ok) say("  saved Movies/crt-probe/${it.displayName}")
+                        }
+                        calibVideo = null
+                        recordLocked(fdFinal, nearFull, 8000, "locked-sync") {
+                            recordLocked(fdFinal, half, 5000, "locked-halfexp") { finishAll(fdFinal) }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun nudgeTest(fdFinal: Long, g: Double, drift: Double) {
+            say("Nudge test: one batch with frames +${fmtUs(nudgeNs.toDouble())} µs longer…")
+            sample(800) { before ->
+                val (edgeB, r0) = BandTracker.meanRow(before)
+                cam.post {
+                    val err = cam.hsNudge(case(fdFinal, half), awbLock = true, extraNs = nudgeNs)
+                    runOnUiThread {
+                        if (err != null) { say("  nudge failed: $err"); stopCalibClip(fdFinal); return@runOnUiThread }
+                        after(700) {
+                            sample(800) { afterS ->
+                                val (edgeA, r1) = BandTracker.meanRow(afterS)
+                                // Remove the remaining slow drift over the ~1.5 s between the two averages.
+                                val jump = r1 - r0 - drift * 1.5
+                                val one = g * nudgeNs / 1000.0
+                                say("  band moved %+.1f px (%s → %s edge); one frame of +%.0f µs should move it %+.1f px".format(
+                                    jump, edgeB, edgeA, nudgeNs / 1000.0, one))
+                                if (one != 0.0 && jump.isFinite()) {
+                                    val ratio = jump / one
+                                    say("  ratio %.2f → %s".format(ratio, when {
+                                        kotlin.math.abs(ratio - 1) < 0.35 -> "the nudge applied to ONE frame"
+                                        kotlin.math.abs(ratio - 2) < 0.5 -> "the nudge applied to a whole 2-frame batch (still usable for parking)"
+                                        kotlin.math.abs(ratio) < 0.3 -> "the nudge had no visible effect"
+                                        else -> "unclear; see the calibration clip"
+                                    }))
+                                }
+                                stopCalibClip(fdFinal)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun calibrate() {
+            measure("frame ${fmtUs(f0.toDouble())} µs", 2500) { s0 ->
+                setTiming(f0 + delta, half) {
+                    after(500) {
+                        measure("frame ${fmtUs((f0 + delta).toDouble())} µs", 2500) { s1 ->
+                            val fStar = BandTracker.zeroDriftFrameDuration(f0, s0.pxPerSec, delta, s1.pxPerSec)
+                            val g = BandTracker.pxPerMicrosecond(s0.pxPerSec, s1.pxPerSec, delta, hz)
+                            if (!fStar.isFinite() || kotlin.math.abs(fStar - f0) > 300_000) {
+                                fail("the drift didn't respond to the timing change as expected " +
+                                    "(%+.2f vs %+.2f px/s).".format(s0.pxPerSec, s1.pxPerSec)); return@measure
+                            }
+                            say("  sensitivity %.4f px per µs of phase; zero-drift frame %s µs".format(g, fmtUs(fStar)))
+                            val f1 = fStar.roundToLong()
+                            setTiming(f1, half) {
+                                after(500) {
+                                    measure("calibrated frame ${fmtUs(f1.toDouble())} µs", 3000) { sA ->
+                                        val f2 = (f1 - sA.pxPerSec * delta / (s1.pxPerSec - s0.pxPerSec)).roundToLong()
+                                        setTiming(f2, half) {
+                                            after(500) {
+                                                measure("refined frame ${fmtUs(f2.toDouble())} µs", 3000) { sB ->
+                                                    val cycle = if (sB.pxPerSec != 0.0) 320.0 / kotlin.math.abs(sB.pxPerSec) else Double.POSITIVE_INFINITY
+                                                    say("  remaining drift %+.2f px/s → band crosses the screen about every %s".format(
+                                                        sB.pxPerSec, fmtSeconds(cycle)))
+                                                    nudgeTest(f2, g, sB.pxPerSec)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Start: open the high-speed session, record the whole calibration.
+        cam.post {
+            collector = null
+            cam.openHighSpeed(onReady = {
+                runOnUiThread {
+                    val v = try { store.createVideo("hs-calibration-%.3fHz".format(hz)) } catch (e: Exception) { null }
+                    if (v == null) { fail("could not create a video file"); return@runOnUiThread }
+                    calibVideo = v
+                    cam.post {
+                        val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, 12_000_000, hint) ?: cam.hsRepeat(case(f0, half), awbLock = false)
+                        runOnUiThread {
+                            if (err != null) { fail(err); return@runOnUiThread }
+                            // Let white balance settle, then lock it.
+                            after(1200) { setTiming(f0, half) { after(600) { calibrate() } } }
+                        }
+                    }
+                }
+            }, onError = { msg -> runOnUiThread { say("Stopped: $msg"); finishReport() } })
+        }
+    }
+
 
     // ---- High-speed experiment ----
 
@@ -1148,6 +1431,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             addView(row(label("k "), kField, label("   exposure periods "), periodsField))
             addView(buttonRow(button("High-speed test (preview)") { runHighSpeedTest() }))
             addView(buttonRow(button("High-speed recording test") { runHighSpeedRecordingTest() }))
+            addView(buttonRow(button("High-speed band calibration") { runHsBandSuite() }))
 
             addView(sectionTitle("Output"))
             addView(buttonRow(
