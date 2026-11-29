@@ -76,6 +76,7 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
+    private var previewTexture: SurfaceTexture? = null
     private var recorderSurface: Surface? = null
     private var recorder: MediaRecorder? = null
 
@@ -131,6 +132,7 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
         handler = h
         executor = Executor { h.post(it) }
 
+        previewTexture = texture
         texture.setDefaultBufferSize(streamSize.width, streamSize.height)
         previewSurface = Surface(texture)
 
@@ -208,7 +210,18 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
      * Create the normal (regular) session. [onReady] is used when coming back
      * from the high-speed test; otherwise the listener is told the camera is ready.
      */
+    /**
+     * TextureView resets its buffer size to the view's pixel size whenever the
+     * view is resized (keyboard, system bars). The camera needs exactly
+     * [streamSize] (high-speed mode only accepts a few sizes), so set it again
+     * before every session is created.
+     */
+    fun pinPreviewBufferSize() {
+        previewTexture?.setDefaultBufferSize(streamSize.width, streamSize.height)
+    }
+
     private fun createSession(d: CameraDevice, onReady: (() -> Unit)? = null) {
+        pinPreviewBufferSize()
         val outputs = listOf(OutputConfiguration(previewSurface!!), OutputConfiguration(recorderSurface!!))
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR, outputs, executor!!,
@@ -402,6 +415,7 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
             createSession(d) { onDone(results, error) }
         }
 
+        pinPreviewBufferSize()
         val outputs = listOf(OutputConfiguration(previewSurface!!))
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_HIGH_SPEED, outputs, executor!!,
@@ -539,6 +553,7 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
             createSession(d) { onDone(results, error) }
         }
 
+        pinPreviewBufferSize()
         val outputs = listOf(OutputConfiguration(previewSurface!!), OutputConfiguration(recorderSurface!!))
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_HIGH_SPEED, outputs, executor!!,
@@ -685,6 +700,7 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
             session = null
             device?.close(); device = null
             previewSurface?.release(); previewSurface = null
+            previewTexture = null
             recorderSurface?.release(); recorderSurface = null
             lastTimestamp = 0L
             t?.quitSafely()

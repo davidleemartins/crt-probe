@@ -1036,7 +1036,11 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                         startCameraIfReady()
                     }
                 }
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = configureTransform(w, h)
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    // The view just reset the buffer to its own size; put the camera size back.
+                    camera?.pinPreviewBufferSize()
+                    configureTransform(w, h)
+                }
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
