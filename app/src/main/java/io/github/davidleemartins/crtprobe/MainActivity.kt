@@ -199,7 +199,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         runOnUiThread {
             appendOutput("ERROR: $message")
             stepNext = null
-            setBusy(false)
+            if (busy) finishRun()
         }
     }
 
@@ -487,12 +487,14 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                 appendOutput(table)
                 summary.appendLine(table)
                 writeSummary()
-                setBusy(false)
+                finishRun()
                 return
             }
             val plan = readPlan(refreshOverride = presets[i], ignoreKOverride = true)
-            if (plan == null) { setBusy(false); return }
+            if (plan == null) { finishRun(); return }
             applyPlan(plan)
+            showProgress("Preset ${i + 1} of ${presets.size}: ${"%.2f".format(plan.refreshHz)} Hz",
+                i.toDouble() / presets.size, (i + 1).toDouble() / presets.size, 12_000)
             val label = "preset-%.2fHz-k%d".format(plan.refreshHz, plan.k)
             appendOutput("Preset ${i + 1}/${presets.size}: ${"%.2f".format(plan.refreshHz)} Hz…")
             collect(skip = 20, count = 300) { frames ->
@@ -548,12 +550,13 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         setBusy(true)
         val hint = orientationHint(cam)
         appendOutput("Recording 10 s to Movies/crt-probe/${target.displayName}…")
+        showProgress("Recording 10 s", 0.0, 1.0, 11_000)
         cam.post {
             if (!cam.startRecording(target.pfd.fileDescriptor, hint)) {
                 runOnUiThread {
                     store.finishVideo(target, keep = false)
                     activeVideo = null
-                    setBusy(false)
+                    finishRun()
                 }
                 return@post
             }
@@ -572,7 +575,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                         appendOutput((if (ok) "Saved Movies/crt-probe/${target.displayName}\n" else "Recording failed.\n") +
                             "Frame timing during recording:\n" + stats.report())
                         saveRun("recording-$label", stats.report(), frames)
-                        setBusy(false)
+                        finishRun()
                     }
                 }
             }
@@ -587,7 +590,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     private fun endStep() {
         val n = stepNext
         stepNext = null
-        if (n != null) n() else setBusy(false)
+        if (n != null) n() else finishRun()
     }
 
     /**
@@ -606,7 +609,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             appendOutput("==== Debug testing finished. Pull Download/crt-probe/${store.sessionName}/ and Movies/crt-probe/ ====")
             summary.appendLine("==== Debug testing finished ====")
             writeSummary()
-            setBusy(false)
+            finishRun()
         })
     }
 
@@ -677,6 +680,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         setBusy(true)
         say("== High-speed band calibration at ${"%.3f".format(hz)} Hz (T = ${fmtUs(t)} µs) ==")
         say("Aim at a bright full-screen picture (e.g. a white screen); the CRT should fill most of the preview.")
+        showProgress("Switching to high-speed mode…", 0.0, 0.05, 1500)
 
         fun finishReport() {
             summary.appendLine(log)
@@ -762,6 +766,8 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             val v = try { store.createVideo("hs-$label-%.3ffps-exp%dus".format(1e9 / fd, exp / 1000)) } catch (e: Exception) { null }
             if (v == null) { fail("could not create a video file"); return }
             say("Recording ${ms / 1000} s: $label (frame ${fmtUs(fd.toDouble())} µs, exposure ${fmtUs(exp.toDouble())} µs)…")
+            val (pa, pb) = if (label == "locked-sync") 0.64 to 0.86 else 0.86 to 0.98
+            showProgress("Recording ${ms / 1000} s clip ($label)…", pa, pb, ms + 500)
             cam.post {
                 val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, 20_000_000, hint) ?: cam.hsRepeat(case(fd, exp), awbLock = true)
                 runOnUiThread {
@@ -782,6 +788,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         }
 
         fun finishAll(fdFinal: Long) {
+            showProgress("Saving results…", 0.98, 1.0, 800)
             cam.post {
                 val frames = cam.hsFramesSnapshot()
                 cam.closeHighSpeed { err ->
@@ -799,6 +806,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
 
         /** End the calibration clip, then record the two locked clips. */
         fun stopCalibClip(fdFinal: Long) {
+            showProgress("Saving calibration clip…", 0.62, 0.64, 600)
             cam.post {
                 cam.hsStopRecorder { ok ->
                     runOnUiThread {
@@ -817,6 +825,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
 
         fun nudgeTest(fdFinal: Long, g: Double, drift: Double) {
             say("Nudge test: one batch with frames +${fmtUs(nudgeNs.toDouble())} µs longer…")
+            showProgress("Nudge test…", 0.54, 0.62, 2400)
             sample(800) { before ->
                 val (edgeB, r0) = BandTracker.meanRow(before)
                 cam.post {
@@ -849,7 +858,9 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         }
 
         fun calibrate() {
+            showProgress("Measuring band drift (1 of 4)…", 0.10, 0.20, 2600)
             measure("frame ${fmtUs(f0.toDouble())} µs", 2500) { s0 ->
+                showProgress("Measuring band drift (2 of 4)…", 0.20, 0.30, 3000)
                 setTiming(f0 + delta, half) {
                     after(500) {
                         measure("frame ${fmtUs((f0 + delta).toDouble())} µs", 2500) { s1 ->
@@ -861,10 +872,12 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                             }
                             say("  sensitivity %.4f px per µs of phase; zero-drift frame %s µs".format(g, fmtUs(fStar)))
                             val f1 = fStar.roundToLong()
+                            showProgress("Measuring band drift (3 of 4)…", 0.30, 0.42, 3500)
                             setTiming(f1, half) {
                                 after(500) {
                                     measure("calibrated frame ${fmtUs(f1.toDouble())} µs", 3000) { sA ->
                                         val f2 = (f1 - sA.pxPerSec * delta / (s1.pxPerSec - s0.pxPerSec)).roundToLong()
+                                        showProgress("Measuring band drift (4 of 4)…", 0.42, 0.54, 3500)
                                         setTiming(f2, half) {
                                             after(500) {
                                                 measure("refined frame ${fmtUs(f2.toDouble())} µs", 3000) { sB ->
@@ -892,6 +905,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                     val v = try { store.createVideo("hs-calibration-%.3fHz".format(hz)) } catch (e: Exception) { null }
                     if (v == null) { fail("could not create a video file"); return@runOnUiThread }
                     calibVideo = v
+                    showProgress("Settling white balance…", 0.05, 0.10, 1800)
                     cam.post {
                         val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, 12_000_000, hint) ?: cam.hsRepeat(case(f0, half), awbLock = false)
                         runOnUiThread {
@@ -1161,15 +1175,86 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     }
 
     private fun appendOutput(text: String) {
+        if (busy && runError == null) {
+            val first = text.trimStart().lineSequence().first()
+            if (first.startsWith("ERROR") || first.startsWith("Stopped") || first.startsWith("Calibration stopped") ||
+                first.contains("timed out")) runError = first
+        }
         output.append(if (text.endsWith("\n")) text else "$text\n")
         outputScroll.post { outputScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun setBusy(b: Boolean) {
+        if (b && !busy) {
+            runError = null
+            doneBanner.visibility = View.GONE
+            showProgress("Running…", 0.0, 0.0, 0)
+        }
+        if (!b) hideProgress()
         busy = b
         actionButtons.forEach { it.isEnabled = !b }
         statusText.text = if (b) "running…" else ""
         if (b) showTab(results = true)
+    }
+
+    // ---- Progress and "done" indicator ----
+
+    /** First error message seen during the current run (null = no errors). */
+    private var runError: String? = null
+    private val progressHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var progressTicker: Runnable? = null
+
+    /**
+     * Show the progress panel. The bar moves smoothly from [from] to [to]
+     * (fractions 0..1) over [durationMs]; durationMs = 0 with from == to == 0
+     * shows a spinning (indeterminate) bar.
+     */
+    private fun showProgress(label: String, from: Double, to: Double, durationMs: Long) {
+        progressPanel.visibility = View.VISIBLE
+        progressLabel.text = label
+        progressTicker?.let { progressHandler.removeCallbacks(it) }
+        if (durationMs <= 0 && from == 0.0 && to == 0.0) {
+            progressBar.isIndeterminate = true
+            return
+        }
+        progressBar.isIndeterminate = false
+        val start = android.os.SystemClock.uptimeMillis()
+        val tick = object : Runnable {
+            override fun run() {
+                val f = if (durationMs <= 0) 1.0 else ((android.os.SystemClock.uptimeMillis() - start).toDouble() / durationMs).coerceIn(0.0, 1.0)
+                progressBar.progress = ((from + (to - from) * f) * 1000).roundToInt()
+                if (f < 1.0) progressHandler.postDelayed(this, 100)
+            }
+        }
+        progressTicker = tick
+        tick.run()
+    }
+
+    private fun hideProgress() {
+        progressTicker?.let { progressHandler.removeCallbacks(it) }
+        progressTicker = null
+        progressPanel.visibility = View.GONE
+    }
+
+    /** End of a run: re-enable buttons, show a large Done / Stopped banner, beep. */
+    private fun finishRun() {
+        val err = runError
+        setBusy(false)
+        showTab(results = true)
+        if (err == null) {
+            doneBanner.text = "✓  Done\nResults saved to Download/crt-probe/${store.sessionName}/\nTap to dismiss"
+            doneBanner.setBackgroundColor(0xE0207A3C.toInt())
+        } else {
+            doneBanner.text = "✗  Stopped\n${err.take(160)}\nTap to dismiss"
+            doneBanner.setBackgroundColor(0xE0A12A2A.toInt())
+        }
+        doneBanner.visibility = View.VISIBLE
+        statusText.text = if (err == null) "done ✓" else "stopped ✗"
+        try {
+            val tone = android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 80)
+            tone.startTone(if (err == null) android.media.ToneGenerator.TONE_PROP_ACK else android.media.ToneGenerator.TONE_PROP_NACK, 400)
+            progressHandler.postDelayed({ tone.release() }, 800)
+        } catch (_: Exception) {}
     }
 
     private fun showTab(results: Boolean) {
@@ -1307,6 +1392,10 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     }
 
     private lateinit var controlsScroll: ScrollView
+    private lateinit var progressPanel: LinearLayout
+    private lateinit var progressLabel: TextView
+    private lateinit var progressBar: android.widget.ProgressBar
+    private lateinit var doneBanner: TextView
     private lateinit var controlsTab: Button
     private lateinit var resultsTab: Button
     private lateinit var statusText: TextView
@@ -1342,12 +1431,36 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             setPadding(dp(6), dp(3), dp(6), dp(3))
             text = "waiting for camera…"
         }
+        progressLabel = label("", 12f).apply { setTextColor(Color.WHITE) }
+        progressBar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+        }
+        progressPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xCC000000.toInt())
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            addView(progressLabel)
+            addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            visibility = View.GONE
+        }
+        doneBanner = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+            visibility = View.GONE
+            setOnClickListener { visibility = View.GONE }
+        }
         val previewPane = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(texture, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
             addView(live, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START))
+            addView(progressPanel, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+            addView(doneBanner, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         }
 
         // Right: tab bar, then either the controls or the results.
