@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.davidleemartins.crtprobe"
         minSdk = 30
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.6.1"
+        versionCode = 8
+        versionName = "0.7.0"
     }
 
     // A fixed, public debug key is committed to the repo so that builds made

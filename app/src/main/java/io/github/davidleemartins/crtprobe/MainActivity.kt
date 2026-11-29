@@ -731,23 +731,29 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         val t = 1e9 / hz
         val iso = progressToIso(isoBar.progress)
         fun ns(x: Double) = x.roundToLong()
+        // Only the fixed 120 fps mode delivered every frame in earlier tests; the
+        // 60-120 and 30-120 modes wrote every other frame empty (green).
+        // The camera needs ~235 µs between exposures, so "full" exposure is T - 300 µs.
+        val nearFull = ns(t - 300_000)
         val cases = listOf(
-            // Exposure = one full refresh period, so the dark band is as small as possible.
-            ProbeCamera.HighSpeedCase("%.3f fps: manual frame T in [60,120]".format(hz), Range(60, 120), true, ns(t), ns(t), iso),
-            ProbeCamera.HighSpeedCase("%.3f fps: manual frame 2T in [30,120]".format(hz / 2), Range(30, 120), true, ns(t), ns(2 * t), iso),
-            ProbeCamera.HighSpeedCase("%.3f fps: manual frame T in [120,120]".format(hz), Range(120, 120), true, ns(t), ns(t), iso),
-            ProbeCamera.HighSpeedCase("baseline: auto exposure, fixed 120 fps", Range(120, 120), false, 0, 0, iso),
+            ProbeCamera.HighSpeedCase("%.3f fps, half-period exposure (band visible) in [120,120]".format(hz),
+                Range(120, 120), true, ns(t / 2), ns(t), iso),
+            ProbeCamera.HighSpeedCase("%.3f fps, exposure T-300µs (sync setting) in [120,120]".format(hz),
+                Range(120, 120), true, nearFull, ns(t), iso),
+            ProbeCamera.HighSpeedCase("%.3f fps (k=2), exposure T-300µs in [120,120]".format(hz / 2),
+                Range(120, 120), true, nearFull, ns(2 * t), iso),
         )
         setBusy(true)
         appendOutput("== High-speed recording test at ${"%.3f".format(hz)} Hz (T = ${fmtUs(t)} µs) ==\n" +
-            "Recording ${cases.size} clips of 5 s to Movies/crt-probe/. The preview may stutter.")
+            "Recording ${cases.size} clips of 5 s to Movies/crt-probe/ (fixed 120 fps mode). The preview may stutter.")
         val hint = orientationHint(cam)
         cam.post {
             collector = null
             cam.runHighSpeedRecordingTests(cases, recordMs = 5_000, skip = 30, orientationHint = hint,
                 openVideo = { c ->
                     val fps = if (c.manual) "%.3ffps".format(1e9 / c.frameDurationNs) else "auto120"
-                    store.createVideo("hs-case${cases.indexOf(c) + 1}-$fps")
+                    val exp = if (c.manual) "-exp%dus".format(c.exposureNs / 1000) else ""
+                    store.createVideo("hs-case${cases.indexOf(c) + 1}-$fps$exp")
                 },
                 closeVideo = { v, ok -> store.finishVideo(v, ok) },
                 onProgress = { msg -> runOnUiThread { appendOutput(msg) } },
