@@ -6,6 +6,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -20,6 +21,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import java.io.File
@@ -202,14 +204,23 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
         r.setInputSurface(surface)
     }
 
-    private fun createSession(d: CameraDevice) {
+    /**
+     * Create the normal (regular) session. [onReady] is used when coming back
+     * from the high-speed test; otherwise the listener is told the camera is ready.
+     */
+    private fun createSession(d: CameraDevice, onReady: (() -> Unit)? = null) {
         val outputs = listOf(OutputConfiguration(previewSurface!!), OutputConfiguration(recorderSurface!!))
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR, outputs, executor!!,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     session = s
-                    listener.onCameraReady(characteristics)
+                    if (onReady != null) {
+                        setRepeating()
+                        onReady()
+                    } else {
+                        listener.onCameraReady(characteristics)
+                    }
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -347,6 +358,143 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
             }
             done(ok)
         }, 300)
+    }
+
+    // ---- High-speed (120/240 fps) experiment ----
+
+    data class HighSpeedCase(
+        val label: String,
+        val fpsRange: Range<Int>,
+        val manual: Boolean,
+        val exposureNs: Long,
+        val frameDurationNs: Long,
+        val iso: Int,
+    )
+
+    data class HighSpeedResult(val case: HighSpeedCase, val frames: List<FrameRecord>, val error: String?)
+
+    /**
+     * Temporarily switch to a constrained high-speed session (preview only, at
+     * [streamSize]) and run each case: a repeating burst built with
+     * createHighSpeedRequestList, with or without manual exposure / frame
+     * duration. Frame timestamps show whether the camera honored the manual
+     * timing. Afterwards the normal session is rebuilt.
+     *
+     * Android documents that high-speed sessions support only a subset of
+     * controls; this measures what this phone actually does.
+     * Must be called on the camera thread. [onDone] runs on the camera thread.
+     */
+    fun runHighSpeedTests(
+        cases: List<HighSpeedCase>,
+        skip: Int,
+        count: Int,
+        onProgress: (String) -> Unit,
+        onDone: (List<HighSpeedResult>, String?) -> Unit,
+    ) {
+        val d = device ?: return onDone(emptyList(), "camera not open")
+        if (isRecording) return onDone(emptyList(), "stop recording first")
+        val results = ArrayList<HighSpeedResult>()
+        val regular = session
+        session = null // apply() must not touch the session while the experiment runs
+        try { regular?.close() } catch (_: Exception) {}
+
+        fun restore(error: String?) {
+            createSession(d) { onDone(results, error) }
+        }
+
+        val outputs = listOf(OutputConfiguration(previewSurface!!))
+        val config = SessionConfiguration(
+            SessionConfiguration.SESSION_HIGH_SPEED, outputs, executor!!,
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    val hs = s as? CameraConstrainedHighSpeedCaptureSession
+                    if (hs == null) {
+                        s.close(); restore("session is not a high-speed session"); return
+                    }
+                    runCase(hs, cases, 0, skip, count, results, onProgress) {
+                        try { hs.close() } catch (_: Exception) {}
+                        restore(null)
+                    }
+                }
+
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    restore("high-speed session configuration failed at ${streamSize.width}x${streamSize.height}")
+                }
+            })
+        try {
+            d.createCaptureSession(config)
+        } catch (e: Exception) {
+            restore("could not create high-speed session: ${e.message}")
+        }
+    }
+
+    private fun runCase(
+        hs: CameraConstrainedHighSpeedCaptureSession,
+        cases: List<HighSpeedCase>,
+        index: Int,
+        skip: Int,
+        count: Int,
+        results: MutableList<HighSpeedResult>,
+        onProgress: (String) -> Unit,
+        finished: () -> Unit,
+    ) {
+        if (index >= cases.size) { finished(); return }
+        val c = cases[index]
+        val next = { handler?.postDelayed({ runCase(hs, cases, index + 1, skip, count, results, onProgress, finished) }, 300) }
+        onProgress("High-speed case ${index + 1}/${cases.size}: ${c.label}…")
+
+        val frames = ArrayList<FrameRecord>()
+        var seen = 0
+        var done = false
+        val cb = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                if (done) return
+                val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                if (++seen <= skip) return
+                frames += FrameRecord(
+                    result.frameNumber, ts,
+                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                    result.get(CaptureResult.SENSOR_FRAME_DURATION),
+                    result.get(CaptureResult.SENSOR_SENSITIVITY),
+                    result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
+                    null,
+                )
+                if (frames.size >= count) {
+                    done = true
+                    try { hs.stopRepeating() } catch (_: Exception) {}
+                    results += HighSpeedResult(c, ArrayList(frames), null)
+                    next()
+                }
+            }
+        }
+        try {
+            val builder = device!!.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(previewSurface!!)
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, c.fpsRange)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                if (c.manual) {
+                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, c.exposureNs)
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, c.frameDurationNs)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, c.iso)
+                }
+            }
+            val list = hs.createHighSpeedRequestList(builder.build())
+            hs.setRepeatingBurst(list, cb, handler)
+        } catch (e: Exception) {
+            results += HighSpeedResult(c, emptyList(), "${e.javaClass.simpleName}: ${e.message}")
+            next()
+            return
+        }
+        // Watchdog: a case that produces no frames must not hang the test.
+        handler?.postDelayed({
+            if (!done) {
+                done = true
+                try { hs.stopRepeating() } catch (_: Exception) {}
+                results += HighSpeedResult(c, ArrayList(frames), "timed out after ${frames.size} frames")
+                next()
+            }
+        }, 10_000)
     }
 
     fun post(block: () -> Unit) {

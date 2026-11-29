@@ -34,6 +34,7 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Single screen: preview on the left, controls and results on the right.
@@ -197,6 +198,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     override fun onCameraError(message: String) {
         runOnUiThread {
             appendOutput("ERROR: $message")
+            stepNext = null
             setBusy(false)
         }
     }
@@ -333,8 +335,9 @@ class MainActivity : Activity(), ProbeCamera.Listener {
      * Accuracy is relative to the phone's own clock, which is typically
      * within tens of ppm; the final check against a real CRT is the band.
      */
-    private fun runCalibration() {
-        val plan = readPlan() ?: return
+    private fun runCalibration(next: (() -> Unit)? = null) {
+        stepNext = next
+        val plan = readPlan() ?: return endStep()
         val kOverridden = kField.text.toString().isNotBlank()
         val minReq = if (kOverridden) 1L else sessionMinFrameDurationNs
         val target = plan.k * plan.periodNs
@@ -358,7 +361,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             summary.appendLine(log)
             writeSummary()
             applyPlan(plan)
-            setBusy(false)
+            endStep()
         }
 
         fun verify(pattern: List<Long>, expected: Double) {
@@ -375,7 +378,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                     saveText("frames-calibrated-%.3fHz-k%d.csv".format(plan.refreshHz, plan.k), store.framesCsv(frames), "text/csv")
                     writeSummary()
                     applyPlan(plan)
-                    setBusy(false)
+                    endStep()
                 }
             }
         }
@@ -445,8 +448,9 @@ class MainActivity : Activity(), ProbeCamera.Listener {
 
     // ---- Tests ----
 
-    private fun runSingleTest() {
-        val plan = applyFromFields() ?: return
+    private fun runSingleTest(next: (() -> Unit)? = null) {
+        stepNext = next
+        val plan = applyFromFields() ?: return endStep()
         setBusy(true)
         val label = "%.3fHz-k%d".format(plan.refreshHz, plan.k)
         appendOutput("Running 300-frame test at ${"%.3f".format(plan.refreshHz)} Hz…")
@@ -455,7 +459,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             runOnUiThread {
                 appendOutput(stats.report())
                 saveRun(label, stats.report(), frames)
-                setBusy(false)
+                endStep()
             }
         }
     }
@@ -498,12 +502,13 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         runIndex(0)
     }
 
-    private fun runNudge() {
-        val plan = applyFromFields() ?: return
+    private fun runNudge(next: (() -> Unit)? = null) {
+        stepNext = next
+        val plan = applyFromFields() ?: return endStep()
         val extraUs = nudgeField.text.toString().trim().toLongOrNull()
         if (extraUs == null || extraUs == 0L || kotlin.math.abs(extraUs) > 20_000) {
             appendOutput("Enter a nudge between -20000 and 20000 µs (not 0).")
-            return
+            return endStep()
         }
         val extraNs = extraUs * 1000
         if (plan.frameDurationNs + extraNs < sessionMinFrameDurationNs) {
@@ -519,7 +524,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             runOnUiThread {
                 appendOutput(result.report())
                 saveRun("nudge-${"%+d".format(extraUs)}us", result.report(), frames)
-                setBusy(false)
+                endStep()
             }
         }
     }
@@ -568,12 +573,153 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         }
     }
 
+    // ---- Step chaining and the debug suite ----
+
+    /** What to run when the current test finishes (null = nothing, re-enable buttons). */
+    private var stepNext: (() -> Unit)? = null
+
+    private fun endStep() {
+        val n = stepNext
+        stepNext = null
+        if (n != null) n() else setBusy(false)
+    }
+
+    /**
+     * Debug testing: runs the current diagnostic steps back to back.
+     *  1. 60.15 Hz with k forced to 2: is the camera's 30 fps limit real?
+     *  2. Calibrate lock at 59.94 Hz (automatic k).
+     *  3. Phase nudge at 59.94 Hz, using that calibration.
+     *  4. High-speed test at 60.15 Hz: does 120/240 fps mode accept manual timing?
+     * The field values are restored afterwards. Takes about 2 minutes.
+     */
+    private fun runDebugSuite() {
+        val savedRefresh = refreshField.text.toString()
+        val savedK = kField.text.toString()
+        setBusy(true)
+        appendOutput("==== Debug testing: 4 steps, about 2 minutes. Keep the phone still. ====")
+
+        fun finish() {
+            refreshField.setText(savedRefresh)
+            kField.setText(savedK)
+            appendOutput("==== Debug testing finished. Pull Download/crt-probe/${store.sessionName}/summary.txt ====")
+            summary.appendLine("==== Debug testing finished ====")
+            writeSummary()
+            applyFromFields()
+            setBusy(false)
+        }
+        fun step4() {
+            appendOutput("---- Step 4/4: high-speed test at 60.15 Hz ----")
+            refreshField.setText("60.15"); kField.setText("")
+            runHighSpeedTest(next = ::finish)
+        }
+        fun step3() {
+            appendOutput("---- Step 3/4: phase nudge at 59.94 Hz ----")
+            runNudge(next = ::step4)
+        }
+        fun step2() {
+            appendOutput("---- Step 2/4: calibrate lock at 59.94 Hz ----")
+            refreshField.setText("59.94"); kField.setText("")
+            runCalibration(next = ::step3)
+        }
+        appendOutput("---- Step 1/4: 60.15 Hz with k = 2 (below the advertised minimum) ----")
+        summary.appendLine("==== Debug testing started ====")
+        refreshField.setText("60.15"); kField.setText("2")
+        runSingleTest(next = ::step2)
+    }
+
+    // ---- High-speed experiment ----
+
+    /**
+     * Does the camera's 120/240 fps mode accept manual timing? Runs five cases
+     * built from the entered refresh rate R (period T) and reports what the
+     * frame timestamps show.
+     */
+    private fun runHighSpeedTest(next: (() -> Unit)? = null) {
+        stepNext = next
+        val cam = camera ?: return endStep()
+        val hz = refreshField.text.toString().trim().toDoubleOrNull()
+        if (hz == null || hz < 20 || hz > 300) {
+            appendOutput("Enter a refresh rate between 20 and 300 Hz first.")
+            return endStep()
+        }
+        val t = 1e9 / hz
+        val iso = progressToIso(isoBar.progress)
+        fun r(lo: Int, hi: Int) = Range(lo, hi)
+        fun ns(x: Double) = x.roundToLong()
+        val cases = listOf(
+            ProbeCamera.HighSpeedCase("auto exposure, fixed 120 fps", r(120, 120), false, 0, 0, iso),
+            ProbeCamera.HighSpeedCase("manual, frame T/2 (%.3f fps) in [120,120]".format(2 * hz), r(120, 120), true, ns(t / 2), ns(t / 2), iso),
+            ProbeCamera.HighSpeedCase("manual, frame T (%.3f fps) in [60,120]".format(hz), r(60, 120), true, ns(t / 2), ns(t), iso),
+            ProbeCamera.HighSpeedCase("manual, frame 2T (%.3f fps) in [30,120]".format(hz / 2), r(30, 120), true, ns(t), ns(2 * t), iso),
+            ProbeCamera.HighSpeedCase("manual, frame T/4 (%.3f fps) in [240,240]".format(4 * hz), r(240, 240), true, ns(t / 4), ns(t / 4), iso),
+        )
+        setBusy(true)
+        appendOutput("== High-speed test at ${"%.3f".format(hz)} Hz (T = ${fmtUs(t)} µs) ==\n" +
+            "Switching the camera to its high-speed mode; the preview may freeze or flicker.")
+        cam.post {
+            collector = null
+            cam.runHighSpeedTests(cases, skip = 30, count = 240,
+                onProgress = { msg -> runOnUiThread { appendOutput(msg) } },
+                onDone = { results, error ->
+                    val report = highSpeedReport(hz, results, error)
+                    runOnUiThread {
+                        appendOutput(report)
+                        summary.appendLine(report)
+                        results.forEachIndexed { i, res ->
+                            if (res.frames.isNotEmpty()) {
+                                saveText("frames-highspeed-case${i + 1}.csv", store.framesCsv(res.frames), "text/csv")
+                            }
+                        }
+                        writeSummary()
+                        currentPlan?.let { applyPlan(it) }
+                        endStep()
+                    }
+                })
+        }
+    }
+
+    private fun highSpeedReport(hz: Double, results: List<ProbeCamera.HighSpeedResult>, error: String?): String = buildString {
+        appendLine("== High-speed results (${"%.3f".format(hz)} Hz) ==")
+        if (error != null) appendLine("Error: $error")
+        results.forEachIndexed { i, res ->
+            val c = res.case
+            appendLine("Case ${i + 1}: ${c.label}")
+            if (res.error != null) appendLine("  error: ${res.error}")
+            if (res.frames.size < 2) { appendLine("  no usable frames"); return@forEachIndexed }
+            val sorted = res.frames.sortedBy { it.frameNumber }
+            val intervals = (1 until sorted.size)
+                .filter { sorted[it].frameNumber - sorted[it - 1].frameNumber == 1L }
+                .map { (sorted[it].timestampNs - sorted[it - 1].timestampNs).toDouble() }
+            val median = Timing.medianInterval(res.frames)
+            val span = (sorted.last().timestampNs - sorted.first().timestampNs).toDouble() /
+                (sorted.last().frameNumber - sorted.first().frameNumber)
+            val mean = intervals.average()
+            val std = kotlin.math.sqrt(intervals.sumOf { (it - mean) * (it - mean) } / intervals.size)
+            val expMean = res.frames.mapNotNull { it.exposureNs }.average()
+            val fdMean = res.frames.mapNotNull { it.frameDurationNs }.average()
+            if (c.manual) {
+                appendLine("  requested: frame ${fmtUs(c.frameDurationNs.toDouble())} µs, exposure ${fmtUs(c.exposureNs.toDouble())} µs")
+            }
+            appendLine("  reported:  frame ${fmtUs(fdMean)} µs, exposure ${fmtUs(expMean)} µs")
+            appendLine("  measured:  median ${fmtUs(median)} µs, span mean ${fmtUs(span)} µs (%.3f fps), std ${fmtUs(std)} µs".format(1e9 / span))
+            appendLine("             min ${fmtUs(intervals.minOrNull() ?: Double.NaN)}  max ${fmtUs(intervals.maxOrNull() ?: Double.NaN)} µs, ${res.frames.size} frames")
+            if (c.manual) {
+                // 0.5% tolerance covers the ~0.07% clock offset and the camera's rounding.
+                val fdOk = kotlin.math.abs(span - c.frameDurationNs) / c.frameDurationNs < 0.005
+                val expOk = kotlin.math.abs(expMean - c.exposureNs) / c.exposureNs < 0.01
+                appendLine("  verdict:   frame timing ${if (fdOk) "FOLLOWED the request" else "did NOT follow the request"}; " +
+                    "exposure ${if (expOk) "followed" else "did NOT follow"}")
+            }
+        }
+        appendLine("If case 2 or 5 followed its request, high frame rates with CRT sync may be possible on this phone.")
+    }
+
     /**
      * Start a collector on the camera thread, with a watchdog so a stalled
      * camera produces an error instead of a stuck UI.
      */
     private fun collect(skip: Int, count: Int, onEach: ((Int) -> Unit)? = null, onDone: (List<FrameRecord>) -> Unit) {
-        val cam = camera ?: run { setBusy(false); return }
+        val cam = camera ?: run { endStep(); return }
         val c = Collector(skip, count, onEach, onDone)
         cam.post { collector = c }
         // At 20 fps, 320 frames take 16 s; allow generous slack.
@@ -583,7 +729,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                 runOnUiThread {
                     appendOutput("ERROR: timed out waiting for frames (${c.frames.size}/$count collected, " +
                         "${cam.captureFailures} capture failures).")
-                    setBusy(false)
+                    endStep()
                 }
             }
         }
@@ -877,6 +1023,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             addView(awbLock)
 
             addView(sectionTitle("Tests"))
+            addView(buttonRow(button("Debug testing (runs all checks)") { runDebugSuite() }))
             addView(buttonRow(
                 button("Run test (300)") { runSingleTest() },
                 button("Run all presets") { runAllPresets() },
@@ -887,6 +1034,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
 
             addView(sectionTitle("Advanced"))
             addView(row(label("k "), kField, label("   exposure periods "), periodsField))
+            addView(buttonRow(button("High-speed test (120/240 fps)") { runHighSpeedTest() }))
 
             addView(sectionTitle("Output"))
             addView(buttonRow(
