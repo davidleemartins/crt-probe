@@ -389,14 +389,20 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         }
 
         fun bracket() {
-            val below = points.filter { it.second <= target }.maxByOrNull { it.second }
-            val above = points.filter { it.second >= target }.minByOrNull { it.second }
+            // Closest measured interval on each side of the target. Ties (several
+            // requests giving the same interval) pick the request nearest the other
+            // side, so the bisection keeps narrowing instead of re-measuring.
+            val below = points.filter { it.second <= target }
+                .maxWithOrNull(compareBy<Pair<Long, Double>> { it.second }.thenBy { it.first })
+            val above = points.filter { it.second >= target }
+                .minWithOrNull(compareBy<Pair<Long, Double>> { it.second }.thenByDescending { it.first })
             if (below != null && above != null) {
                 val lo = minOf(below.first, above.first)
                 val hi = maxOf(below.first, above.first)
-                if (refineCount < 6 && hi - lo > 200 && below.second != above.second) {
+                val mid = (lo + hi) / 2
+                if (refineCount < 6 && hi - lo > 200 && below.second != above.second &&
+                    points.none { it.first == mid }) {
                     refineCount++
-                    val mid = (lo + hi) / 2
                     measureRequest(plan, mid) { m ->
                         if (m.isNaN()) fail("no frames measured") else { record(mid, m); bracket() }
                     }
@@ -586,17 +592,16 @@ class MainActivity : Activity(), ProbeCamera.Listener {
 
     /**
      * Debug testing: runs the current diagnostic steps back to back.
-     *  1. 60.15 Hz with k forced to 2: is the camera's 30 fps limit real?
-     *  2. Calibrate lock at 59.94 Hz (automatic k).
-     *  3. Phase nudge at 59.94 Hz, using that calibration.
-     *  4. High-speed test at 60.15 Hz: does 120/240 fps mode accept manual timing?
-     * The field values are restored afterwards. Takes about 2 minutes.
+     *  1. Calibrate lock at 59.94 Hz (checks the fixed fine-tuning step).
+     *  2. High-speed recording test at 60.15 Hz: does the sensor really run at
+     *     the requested rate in 120 fps mode? Records four 5 s clips.
+     * The field values are restored afterwards. Takes about 1.5 minutes.
      */
     private fun runDebugSuite() {
         val savedRefresh = refreshField.text.toString()
         val savedK = kField.text.toString()
         setBusy(true)
-        appendOutput("==== Debug testing: 4 steps, about 2 minutes. Keep the phone still. ====")
+        appendOutput("==== Debug testing: 2 steps, about 1.5 minutes. Keep the phone still. ====")
 
         fun finish() {
             refreshField.setText(savedRefresh)
@@ -607,24 +612,15 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             applyFromFields()
             setBusy(false)
         }
-        fun step4() {
-            appendOutput("---- Step 4/4: high-speed test at 60.15 Hz ----")
-            refreshField.setText("60.15"); kField.setText("")
-            runHighSpeedTest(next = ::finish)
-        }
-        fun step3() {
-            appendOutput("---- Step 3/4: phase nudge at 59.94 Hz ----")
-            runNudge(next = ::step4)
-        }
         fun step2() {
-            appendOutput("---- Step 2/4: calibrate lock at 59.94 Hz ----")
-            refreshField.setText("59.94"); kField.setText("")
-            runCalibration(next = ::step3)
+            appendOutput("---- Step 2/2: high-speed recording test at 60.15 Hz ----")
+            refreshField.setText("60.15"); kField.setText("")
+            runHighSpeedRecordingTest(next = ::finish)
         }
-        appendOutput("---- Step 1/4: 60.15 Hz with k = 2 (below the advertised minimum) ----")
+        appendOutput("---- Step 1/2: calibrate lock at 59.94 Hz ----")
         summary.appendLine("==== Debug testing started ====")
-        refreshField.setText("60.15"); kField.setText("2")
-        runSingleTest(next = ::step2)
+        refreshField.setText("59.94"); kField.setText("")
+        runCalibration(next = ::step2)
     }
 
     // ---- High-speed experiment ----
@@ -712,6 +708,104 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             }
         }
         appendLine("If case 2 or 5 followed its request, high frame rates with CRT sync may be possible on this phone.")
+    }
+
+    /**
+     * High-speed RECORDING test: records each case for 5 s with the video
+     * stream included, then reports (a) the capture-result timestamps, which
+     * now include every sensor frame, and (b) the frame timestamps read back
+     * from the saved MP4. Together they show whether the sensor really runs at
+     * the requested rate in high-speed mode.
+     */
+    private fun runHighSpeedRecordingTest(next: (() -> Unit)? = null) {
+        stepNext = next
+        val cam = camera ?: return endStep()
+        val hz = refreshField.text.toString().trim().toDoubleOrNull()
+        if (hz == null || hz < 20 || hz > 300) {
+            appendOutput("Enter a refresh rate between 20 and 300 Hz first.")
+            return endStep()
+        }
+        val t = 1e9 / hz
+        val iso = progressToIso(isoBar.progress)
+        fun ns(x: Double) = x.roundToLong()
+        val cases = listOf(
+            ProbeCamera.HighSpeedCase("%.3f fps: manual frame T in [60,120]".format(hz), Range(60, 120), true, ns(t / 2), ns(t), iso),
+            ProbeCamera.HighSpeedCase("%.3f fps: manual frame 2T in [30,120]".format(hz / 2), Range(30, 120), true, ns(t), ns(2 * t), iso),
+            ProbeCamera.HighSpeedCase("%.3f fps: manual frame T in [120,120]".format(hz), Range(120, 120), true, ns(t / 2), ns(t), iso),
+            ProbeCamera.HighSpeedCase("baseline: auto exposure, fixed 120 fps", Range(120, 120), false, 0, 0, iso),
+        )
+        setBusy(true)
+        appendOutput("== High-speed recording test at ${"%.3f".format(hz)} Hz (T = ${fmtUs(t)} µs) ==\n" +
+            "Recording ${cases.size} clips of 5 s to Movies/crt-probe/. The preview may stutter.")
+        val hint = orientationHint(cam)
+        cam.post {
+            collector = null
+            cam.runHighSpeedRecordingTests(cases, recordMs = 5_000, skip = 30, orientationHint = hint,
+                openVideo = { c -> store.createVideo("hs-case${cases.indexOf(c) + 1}") },
+                closeVideo = { v, ok -> store.finishVideo(v, ok) },
+                onProgress = { msg -> runOnUiThread { appendOutput(msg) } },
+                onDone = { recs, error ->
+                    // Read the files back on the camera thread (quick), then report.
+                    val checks = recs.map { rec -> rec.video?.let { VideoCheck.analyze(this, it.uri) } }
+                    val report = highSpeedRecordingReport(hz, recs, checks, error)
+                    runOnUiThread {
+                        appendOutput(report)
+                        summary.appendLine(report)
+                        recs.forEachIndexed { i, rec ->
+                            if (rec.frames.isNotEmpty()) {
+                                saveText("frames-hsrec-case${i + 1}.csv", store.framesCsv(rec.frames), "text/csv")
+                            }
+                        }
+                        writeSummary()
+                        currentPlan?.let { applyPlan(it) }
+                        endStep()
+                    }
+                })
+        }
+    }
+
+    private fun highSpeedRecordingReport(
+        hz: Double,
+        recs: List<ProbeCamera.HighSpeedRecording>,
+        checks: List<VideoCheck.Result?>,
+        error: String?,
+    ): String = buildString {
+        appendLine("== High-speed recording results (${"%.3f".format(hz)} Hz) ==")
+        if (error != null) appendLine("Error: $error")
+        recs.forEachIndexed { i, rec ->
+            val c = rec.case
+            appendLine("Case ${i + 1}: ${c.label}")
+            if (rec.error != null) appendLine("  error: ${rec.error}")
+            if (c.manual) appendLine("  requested: frame ${fmtUs(c.frameDurationNs.toDouble())} µs, exposure ${fmtUs(c.exposureNs.toDouble())} µs")
+            if (rec.frames.size >= 2) {
+                val sorted = rec.frames.sortedBy { it.frameNumber }
+                val median = Timing.medianInterval(rec.frames)
+                val span = (sorted.last().timestampNs - sorted.first().timestampNs).toDouble() /
+                    (sorted.last().frameNumber - sorted.first().frameNumber)
+                val fdMean = rec.frames.mapNotNull { it.frameDurationNs }.average()
+                val expMean = rec.frames.mapNotNull { it.exposureNs }.average()
+                appendLine("  reported:  frame ${fmtUs(fdMean)} µs, exposure ${fmtUs(expMean)} µs")
+                appendLine("  results:   ${rec.frames.size} in 5 s, median interval ${fmtUs(median)} µs, " +
+                    "span mean ${fmtUs(span)} µs (%.3f fps)".format(1e9 / span))
+                val ratio = median / fdMean
+                appendLine("  ratio measured/reported: %.3f  →  %s".format(ratio, when {
+                    kotlin.math.abs(ratio - 1) < 0.02 -> "sensor runs at the reported rate (explanation A)"
+                    kotlin.math.abs(ratio - 2) < 0.04 -> "frames are 2x the reported length (explanation B)"
+                    else -> "neither 1x nor 2x; see the CSV"
+                }))
+                if (c.manual) {
+                    val followed = kotlin.math.abs(span - c.frameDurationNs) / c.frameDurationNs < 0.005
+                    appendLine("  vs request: ${"%+.0f".format((span - c.frameDurationNs) / c.frameDurationNs * 1e6)} ppm → " +
+                        if (followed) "FOLLOWED the request" else "did NOT follow the request")
+                }
+            } else {
+                appendLine("  no capture results")
+            }
+            val check = checks.getOrNull(i)
+            appendLine("  " + (check?.report() ?: if (rec.recorded) "file not checked" else "no file saved"))
+            rec.video?.let { if (rec.recorded) appendLine("  saved: Movies/crt-probe/${it.displayName}") }
+        }
+        appendLine("Explanation A in case 1 means 60 fps CRT sync recording is possible; in case 2, 30.075 fps for ~60.1 Hz sources.")
     }
 
     /**
@@ -1034,7 +1128,8 @@ class MainActivity : Activity(), ProbeCamera.Listener {
 
             addView(sectionTitle("Advanced"))
             addView(row(label("k "), kField, label("   exposure periods "), periodsField))
-            addView(buttonRow(button("High-speed test (120/240 fps)") { runHighSpeedTest() }))
+            addView(buttonRow(button("High-speed test (preview)") { runHighSpeedTest() }))
+            addView(buttonRow(button("High-speed recording test") { runHighSpeedRecordingTest() }))
 
             addView(sectionTitle("Output"))
             addView(buttonRow(

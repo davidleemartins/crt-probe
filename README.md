@@ -37,9 +37,10 @@ dark band stops moving.
 
 | Button | What it does |
 | --- | --- |
-| Debug testing | Runs the current checks back to back (about 2 minutes): 60.15 Hz with k forced to 2, Calibrate lock at 59.94 Hz, Phase nudge with that calibration, then the high-speed test. |
+| Debug testing | Runs the current checks back to back (about 1.5 minutes): Calibrate lock at 59.94 Hz, then the high-speed recording test at 60.15 Hz. |
 | Calibrate lock | Adjusts the request until the real frame interval (from timestamps) equals k × refresh period, mixing two of the camera's step sizes in a 20-frame pattern if needed. Later tests at that rate use it. |
-| High-speed test | Switches to the 120/240 fps mode and checks whether manual exposure and frame duration are honored there. |
+| High-speed test (preview) | Switches to the 120/240 fps mode and checks whether manual exposure and frame duration are honored there. The preview stream only receives every 2nd or 4th frame in this mode. |
+| High-speed recording test | Records four 5 s clips in the high-speed mode with manual timing, then checks both the camera's frame timestamps and the timestamps stored in each MP4 to find the true sensor rate. |
 | Apply | Sends the current settings to the camera (preview only). |
 | Run test (300) | Skips 20 frames, then logs 300 frames: requested vs reported exposure and frame duration, timestamp intervals (mean, std dev, min, max), effective fps, and the predicted band cycle. |
 | Run all presets | Runs the 300-frame test at 50, 59.94, 60, 60.15, 70.09, 75 and 85 Hz with automatic k, then prints a table. |

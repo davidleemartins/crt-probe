@@ -494,7 +494,177 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
                 results += HighSpeedResult(c, ArrayList(frames), "timed out after ${frames.size} frames")
                 next()
             }
-        }, 10_000)
+        }, 30_000)
+    }
+
+    // ---- High-speed RECORDING experiment ----
+
+    data class HighSpeedRecording(
+        val case: HighSpeedCase,
+        /** Every capture result while recording (preview + video requests). */
+        val frames: List<FrameRecord>,
+        val video: ResultsStore.VideoTarget?,
+        val recorded: Boolean,
+        val error: String?,
+    )
+
+    /**
+     * Like [runHighSpeedTests], but the session includes the recorder surface
+     * and each case is recorded for [recordMs]. The video stream receives every
+     * sensor frame, so the capture-result timestamps and the saved file show
+     * the camera's true frame rate (the preview-only test saw only every 2nd
+     * or 4th frame).
+     *
+     * [openVideo] / [closeVideo] create and finish the output file for a case.
+     * Must be called on the camera thread; [onDone] runs on the camera thread.
+     */
+    fun runHighSpeedRecordingTests(
+        cases: List<HighSpeedCase>,
+        recordMs: Long,
+        skip: Int,
+        orientationHint: Int,
+        openVideo: (HighSpeedCase) -> ResultsStore.VideoTarget?,
+        closeVideo: (ResultsStore.VideoTarget, Boolean) -> Unit,
+        onProgress: (String) -> Unit,
+        onDone: (List<HighSpeedRecording>, String?) -> Unit,
+    ) {
+        val d = device ?: return onDone(emptyList(), "camera not open")
+        if (isRecording) return onDone(emptyList(), "stop recording first")
+        val results = ArrayList<HighSpeedRecording>()
+        val regular = session
+        session = null
+        try { regular?.close() } catch (_: Exception) {}
+
+        fun restore(error: String?) {
+            createSession(d) { onDone(results, error) }
+        }
+
+        val outputs = listOf(OutputConfiguration(previewSurface!!), OutputConfiguration(recorderSurface!!))
+        val config = SessionConfiguration(
+            SessionConfiguration.SESSION_HIGH_SPEED, outputs, executor!!,
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    val hs = s as? CameraConstrainedHighSpeedCaptureSession
+                    if (hs == null) {
+                        s.close(); restore("session is not a high-speed session"); return
+                    }
+                    recordCase(hs, cases, 0, recordMs, skip, orientationHint, openVideo, closeVideo, results, onProgress) {
+                        try { hs.close() } catch (_: Exception) {}
+                        restore(null)
+                    }
+                }
+
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    restore("high-speed session (preview + recorder) configuration failed at ${streamSize.width}x${streamSize.height}")
+                }
+            })
+        try {
+            d.createCaptureSession(config)
+        } catch (e: Exception) {
+            restore("could not create high-speed session: ${e.message}")
+        }
+    }
+
+    private fun recordCase(
+        hs: CameraConstrainedHighSpeedCaptureSession,
+        cases: List<HighSpeedCase>,
+        index: Int,
+        recordMs: Long,
+        skip: Int,
+        orientationHint: Int,
+        openVideo: (HighSpeedCase) -> ResultsStore.VideoTarget?,
+        closeVideo: (ResultsStore.VideoTarget, Boolean) -> Unit,
+        results: MutableList<HighSpeedRecording>,
+        onProgress: (String) -> Unit,
+        finished: () -> Unit,
+    ) {
+        if (index >= cases.size) { finished(); return }
+        val c = cases[index]
+        val next = {
+            handler?.postDelayed({
+                recordCase(hs, cases, index + 1, recordMs, skip, orientationHint, openVideo, closeVideo, results, onProgress, finished)
+            }, 500)
+        }
+        onProgress("High-speed recording ${index + 1}/${cases.size}: ${c.label} (${recordMs / 1000} s)…")
+
+        val video = try { openVideo(c) } catch (e: Exception) { null }
+        if (video == null) {
+            results += HighSpeedRecording(c, emptyList(), null, false, "could not create the video file")
+            next(); return
+        }
+
+        // The encoder must be told the high rate, or it may drop frames.
+        val r = newRecorder()
+        try {
+            val fps = c.fpsRange.upper
+            r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            r.setVideoSize(streamSize.width, streamSize.height)
+            r.setVideoFrameRate(fps)
+            r.setCaptureRate(fps.toDouble())
+            r.setVideoEncodingBitRate(50_000_000)
+            r.setOrientationHint(orientationHint)
+            r.setInputSurface(recorderSurface!!)
+            r.setOutputFile(video.pfd.fileDescriptor)
+            r.prepare()
+            r.start()
+        } catch (e: Exception) {
+            r.release()
+            closeVideo(video, false)
+            results += HighSpeedRecording(c, emptyList(), null, false, "recorder setup failed: ${e.javaClass.simpleName}: ${e.message}")
+            next(); return
+        }
+
+        val frames = ArrayList<FrameRecord>()
+        var seen = 0
+        val cb = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                if (++seen <= skip) return
+                frames += FrameRecord(
+                    result.frameNumber, ts,
+                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                    result.get(CaptureResult.SENSOR_FRAME_DURATION),
+                    result.get(CaptureResult.SENSOR_SENSITIVITY),
+                    result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
+                    null,
+                )
+            }
+        }
+
+        var error: String? = null
+        try {
+            val builder = device!!.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(previewSurface!!)
+                addTarget(recorderSurface!!)
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, c.fpsRange)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                if (c.manual) {
+                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, c.exposureNs)
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, c.frameDurationNs)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, c.iso)
+                }
+            }
+            hs.setRepeatingBurst(hs.createHighSpeedRequestList(builder.build()), cb, handler)
+        } catch (e: Exception) {
+            error = "${e.javaClass.simpleName}: ${e.message}"
+        }
+
+        handler?.postDelayed({
+            try { hs.stopRepeating() } catch (_: Exception) {}
+            // Let in-flight frames reach the encoder, then stop it.
+            handler?.postDelayed({
+                val ok = try { r.stop(); true } catch (e: RuntimeException) {
+                    if (error == null) error = "recorder stop failed (no frames reached the encoder?)"
+                    false
+                } finally { r.release() }
+                closeVideo(video, ok)
+                results += HighSpeedRecording(c, ArrayList(frames), if (ok) video else null, ok, error)
+                next()
+            }, 400)
+        }, if (error != null) 100L else recordMs)
     }
 
     fun post(block: () -> Unit) {
