@@ -33,6 +33,12 @@ data class ManualSettings(
     val iso: Int,
     val focusDiopters: Float,
     val awbLock: Boolean,
+    /**
+     * Frame durations to cycle through, one per frame (a repeating burst).
+     * Empty or a single value means every frame uses [frameDurationNs].
+     * Used by calibration to average two camera step sizes to an exact target.
+     */
+    val frameDurationPatternNs: List<Long> = emptyList(),
 )
 
 /**
@@ -225,11 +231,18 @@ class ProbeCamera(private val context: Context, private val listener: Listener) 
 
     private fun setRepeating() {
         val s = session ?: return
-        val req = buildRequest(includeRecorder = isRecording, frameDurationNs = null, tag = null) ?: return
+        val pattern = settings?.frameDurationPatternNs.orEmpty()
         try {
-            s.setRepeatingRequest(req, captureCallback, handler)
+            if (pattern.size <= 1) {
+                val req = buildRequest(isRecording, pattern.firstOrNull(), tag = null) ?: return
+                s.setRepeatingRequest(req, captureCallback, handler)
+            } else {
+                // The camera cycles through this list forever, one request per frame.
+                val burst = pattern.map { buildRequest(isRecording, it, tag = null) ?: return }
+                s.setRepeatingBurst(burst, captureCallback, handler)
+            }
         } catch (e: Exception) {
-            listener.onCameraError("setRepeatingRequest failed: ${e.message}")
+            listener.onCameraError("setRepeating failed: ${e.message}")
         }
     }
 

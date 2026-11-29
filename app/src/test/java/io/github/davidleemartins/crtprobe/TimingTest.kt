@@ -95,6 +95,49 @@ class TimingTest {
         assertEquals(p.targetFps, s.effectiveFps, 1e-6)
     }
 
+    @Test fun ditherHitsTargetAverage() {
+        // Camera can only make 33,311.4 or 33,322.0 µs; target 33,316.0 µs.
+        val a = 33_311_400.0
+        val b = 33_322_000.0
+        val target = 33_316_000.0
+        val d = Timing.ditherPattern(33_333_333, a, 33_344_000, b, target, length = 20)
+        assertEquals(20, d.pattern.size)
+        assertEquals(9, d.countB) // 4.6/10.6 * 20 = 8.68 -> 9
+        assertEquals(d.countB, d.pattern.count { it == 33_344_000L })
+        val mean = d.pattern.map { if (it == 33_344_000L) b else a }.average()
+        assertEquals(d.expectedMeanNs, mean, 1e-6)
+        // Residual is at most half a step divided by the pattern length.
+        assertTrue(kotlin.math.abs(mean - target) <= (b - a) / 40 + 1e-6)
+    }
+
+    @Test fun ditherSpreadsFramesEvenly() {
+        val d = Timing.ditherPattern(1, 0.0, 2, 10.0, 5.0, length = 10)
+        assertEquals(5, d.countB)
+        // Alternating, never two B frames in a row for a 50% mix.
+        for (i in 1 until d.pattern.size) {
+            assertTrue(!(d.pattern[i] == 2L && d.pattern[i - 1] == 2L))
+        }
+    }
+
+    @Test fun ditherClampsOutsideRange() {
+        val d = Timing.ditherPattern(1, 10.0, 2, 20.0, 5.0, length = 10)
+        assertEquals(0, d.countB)
+    }
+
+    @Test fun scaledRequestCorrectsFastSensor() {
+        // Requesting 40,000 µs gave 39,973.8 µs; aim for exactly 40,000 µs.
+        val next = Timing.scaledRequest(40_000_000, 39_973_800.0, 40_000_000.0)
+        assertEquals(40_026_217L, next)
+    }
+
+    @Test fun medianIgnoresDoubledFrame() {
+        val frames = (0 until 50).map { n ->
+            val t = n * 33_311_400L + (if (n >= 25) 33_311_400L else 0L)
+            FrameRecord(n.toLong(), t, null, null, null, null, null)
+        }
+        assertEquals(33_311_400.0, Timing.medianInterval(frames), 1.0)
+    }
+
     @Test fun nudgeAnalysisFindsShift() {
         val base = 33_333_333L
         val nudge = 500_000L

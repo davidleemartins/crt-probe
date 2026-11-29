@@ -267,20 +267,173 @@ class MainActivity : Activity(), ProbeCamera.Listener {
     }
 
     private fun applyPlan(plan: TimingPlan) {
-        val cam = camera ?: return
         currentPlan = plan
-        cam.apply(ManualSettings(
-            exposureNs = plan.exposureNs,
-            frameDurationNs = plan.frameDurationNs,
-            iso = progressToIso(isoBar.progress),
-            focusDiopters = progressToFocus(focusBar.progress),
-            awbLock = awbLock.isChecked,
-        ))
+        val cal = calibrations[calKey(plan)]
+        applyRaw(plan, cal?.pattern ?: listOf(plan.frameDurationNs))
         planText.text = buildString {
             append("${"%.3f".format(plan.refreshHz)} Hz → k=${plan.k}, frame ${fmtUs(plan.frameDurationNs.toDouble())} µs ")
             append("(${"%.3f".format(plan.targetFps)} fps), exposure ${fmtUs(plan.exposureNs.toDouble())} µs")
+            if (cal != null) {
+                append("\n✓ Calibrated: ${describePattern(cal.pattern)}, measured ")
+                append("${fmtUs(cal.measuredMeanNs)} µs (${"%+.1f".format((cal.measuredMeanNs - cal.targetNs) / cal.targetNs * 1e6)} ppm)")
+            }
             plan.notes.forEach { append("\n• $it") }
         }
+    }
+
+    /** Send exposure from [plan] with an explicit frame-duration request or pattern. */
+    private fun applyRaw(plan: TimingPlan, pattern: List<Long>) {
+        val cam = camera ?: return
+        cam.apply(ManualSettings(
+            exposureNs = plan.exposureNs,
+            frameDurationNs = pattern.first(),
+            iso = progressToIso(isoBar.progress),
+            focusDiopters = progressToFocus(focusBar.progress),
+            awbLock = awbLock.isChecked,
+            frameDurationPatternNs = if (pattern.size > 1) pattern else emptyList(),
+        ))
+    }
+
+    // ---- Calibration ----
+
+    private data class Calibration(val pattern: List<Long>, val measuredMeanNs: Double, val targetNs: Double)
+
+    /** Calibrations made this session, keyed by refresh rate, k and exposure. */
+    private val calibrations = HashMap<String, Calibration>()
+
+    private fun calKey(p: TimingPlan) = "%.4f|%d|%d".format(p.refreshHz, p.k, p.exposureNs)
+
+    private fun describePattern(pattern: List<Long>): String {
+        val counts = pattern.groupingBy { it }.eachCount().toSortedMap()
+        return counts.entries.joinToString(" + ") { (fd, n) ->
+            if (counts.size == 1) "${fmtUs(fd.toDouble())} µs every frame" else "$n× ${fmtUs(fd.toDouble())} µs"
+        } + if (counts.size > 1) " per ${pattern.size} frames" else ""
+    }
+
+    /** Apply one request, skip 12 frames, then measure the median interval of 60 frames. */
+    private fun measureRequest(plan: TimingPlan, requestNs: Long, done: (Double) -> Unit) {
+        applyRaw(plan, listOf(requestNs))
+        collect(skip = 12, count = 60) { frames ->
+            val m = Timing.medianInterval(frames)
+            runOnUiThread { if (busy) done(m) }
+        }
+    }
+
+    /**
+     * Find frame-duration requests that make the camera's REAL interval
+     * (measured from frame timestamps) equal k x refresh period.
+     *
+     * 1. Scale the request by target / measured, up to 4 rounds.
+     * 2. The camera rounds requests to its own step size, so usually no single
+     *    request is exact. Find the two closest requests on either side of the
+     *    target (step search, then bisection).
+     * 3. Mix them in a repeating 20-frame pattern so the average is exact.
+     * 4. Verify with 300 frames and remember the result for this refresh rate.
+     *
+     * Accuracy is relative to the phone's own clock, which is typically
+     * within tens of ppm; the final check against a real CRT is the band.
+     */
+    private fun runCalibration() {
+        val plan = readPlan() ?: return
+        val kOverridden = kField.text.toString().isNotBlank()
+        val minReq = if (kOverridden) 1L else sessionMinFrameDurationNs
+        val target = plan.k * plan.periodNs
+        val key = calKey(plan)
+        calibrations.remove(key)
+        currentPlan = plan
+        setBusy(true)
+
+        val log = StringBuilder()
+        fun say(s: String) { log.appendLine(s); appendOutput(s) }
+        say("== Calibrating ${"%.3f".format(plan.refreshHz)} Hz, k=${plan.k} ==")
+        say("Target interval ${fmtUs(target)} µs (${"%.4f".format(1e9 / target)} fps)")
+
+        val points = ArrayList<Pair<Long, Double>>()
+        var searchStep = 2_000L
+        var searchCount = 0
+        var refineCount = 0
+
+        fun fail(msg: String) {
+            say("Calibration stopped: $msg")
+            summary.appendLine(log)
+            writeSummary()
+            applyPlan(plan)
+            setBusy(false)
+        }
+
+        fun verify(pattern: List<Long>, expected: Double) {
+            say("Pattern: ${describePattern(pattern)} (expected mean ${fmtUs(expected)} µs). Verifying with 300 frames…")
+            applyRaw(plan, pattern)
+            collect(skip = 20, count = 300) { frames ->
+                val stats = Timing.summarize("calibrated-%.3fHz-k%d".format(plan.refreshHz, plan.k), plan, frames)
+                runOnUiThread {
+                    if (!busy) return@runOnUiThread
+                    calibrations[key] = Calibration(pattern, stats.intervalSpanMeanNs, target)
+                    say(stats.report())
+                    say("Calibration saved for this refresh rate. Apply, Run test, Phase nudge and Record now use it.")
+                    summary.appendLine(log)
+                    saveText("frames-calibrated-%.3fHz-k%d.csv".format(plan.refreshHz, plan.k), store.framesCsv(frames), "text/csv")
+                    writeSummary()
+                    applyPlan(plan)
+                    setBusy(false)
+                }
+            }
+        }
+
+        fun record(req: Long, m: Double) {
+            points += req to m
+            say("  request ${fmtUs(req.toDouble())} µs → interval ${fmtUs(m)} µs (${fmtSignedUs(m - target)} µs)")
+        }
+
+        fun bracket() {
+            val below = points.filter { it.second <= target }.maxByOrNull { it.second }
+            val above = points.filter { it.second >= target }.minByOrNull { it.second }
+            if (below != null && above != null) {
+                val lo = minOf(below.first, above.first)
+                val hi = maxOf(below.first, above.first)
+                if (refineCount < 6 && hi - lo > 200 && below.second != above.second) {
+                    refineCount++
+                    val mid = (lo + hi) / 2
+                    measureRequest(plan, mid) { m ->
+                        if (m.isNaN()) fail("no frames measured") else { record(mid, m); bracket() }
+                    }
+                    return
+                }
+                val d = Timing.ditherPattern(below.first, below.second, above.first, above.second, target)
+                verify(d.pattern, d.expectedMeanNs)
+                return
+            }
+            // Only one side found so far: step from the closest point toward the target.
+            if (++searchCount > 10) { fail("could not find requests on both sides of the target."); return }
+            val best = points.minByOrNull { kotlin.math.abs(it.second - target) }!!
+            val dir = if (best.second < target) 1 else -1
+            var probe = best.first + dir * searchStep
+            searchStep *= 2
+            if (probe < minReq) {
+                if (best.first <= minReq) {
+                    fail("the target is faster than this camera's shortest frame " +
+                        "(${fmtUs(best.second)} µs at its minimum request). Use a larger k, or set k under Advanced to test below the minimum.")
+                    return
+                }
+                probe = minReq
+            }
+            measureRequest(plan, probe) { m ->
+                if (m.isNaN()) fail("no frames measured") else { record(probe, m); bracket() }
+            }
+        }
+
+        fun iterate(req: Long, round: Int) {
+            measureRequest(plan, req) { m ->
+                if (m.isNaN()) { fail("no frames measured"); return@measureRequest }
+                record(req, m)
+                if (kotlin.math.abs(m - target) <= 300.0) { verify(listOf(req), m); return@measureRequest }
+                if (round >= 3) { bracket(); return@measureRequest }
+                val next = Timing.scaledRequest(req, m, target).coerceAtLeast(minReq)
+                if (points.any { it.first == next }) bracket() else iterate(next, round + 1)
+            }
+        }
+
+        iterate(plan.frameDurationNs.coerceAtLeast(minReq), 0)
     }
 
     private fun applyFromFields(): TimingPlan? = readPlan()?.also { applyPlan(it) }
@@ -728,6 +881,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                 button("Run test (300)") { runSingleTest() },
                 button("Run all presets") { runAllPresets() },
             ))
+            addView(buttonRow(button("Calibrate lock") { runCalibration() }))
             addView(row(label("Nudge "), nudgeField, label(" µs  "), button("Phase nudge") { runNudge() }))
             addView(buttonRow(button("Record 10 s") { runRecording() }))
 

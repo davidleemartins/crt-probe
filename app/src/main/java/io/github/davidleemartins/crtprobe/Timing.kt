@@ -255,7 +255,72 @@ object Timing {
     }
 
     const val NUDGE_TAG = "nudge"
+
+    /**
+     * Robust single-setting measurement: the median of consecutive frame
+     * intervals. Ignores the occasional doubled frame seen at the camera's
+     * maximum rate. NaN if fewer than 2 consecutive frames.
+     */
+    fun medianInterval(frames: List<FrameRecord>): Double {
+        val sorted = frames.sortedBy { it.frameNumber }
+        val intervals = ArrayList<Double>()
+        for (i in 1 until sorted.size) {
+            if (sorted[i].frameNumber - sorted[i - 1].frameNumber == 1L) {
+                intervals += (sorted[i].timestampNs - sorted[i - 1].timestampNs).toDouble()
+            }
+        }
+        return intervals.medianOrNaN()
+    }
+
+    /**
+     * Next request in the calibration loop.
+     *
+     * The camera's real frame interval is close to proportional to the
+     * request (this phone ran ~0.066% fast), so scale the request by
+     * target / measured. Rounding inside the camera means this converges to
+     * within one of the camera's step sizes, not exactly; [ditherPattern]
+     * handles the rest.
+     */
+    fun scaledRequest(requestNs: Long, measuredNs: Double, targetNs: Double): Long =
+        (requestNs * (targetNs / measuredNs)).roundToLong()
+
+    /**
+     * Mix two frame-duration requests so the AVERAGE interval equals the target.
+     *
+     * The camera can only produce certain interval lengths. Given request A
+     * (measured interval intA) and request B (intB) on opposite sides of the
+     * target, use B for a fraction f = (target - intA) / (intB - intA) of the
+     * frames. The pattern repeats every [length] frames via a repeating burst,
+     * which works because this camera applies settings per frame. B frames
+     * are spread evenly (Bresenham), so the band wobbles by at most one step
+     * (microseconds; invisible) instead of drifting.
+     */
+    fun ditherPattern(
+        reqA: Long, intA: Double,
+        reqB: Long, intB: Double,
+        targetNs: Double,
+        length: Int = 20,
+    ): DitherPlan {
+        require(length >= 1)
+        if (intA == intB) return DitherPlan(List(length) { reqA }, intA, 0)
+        val f = ((targetNs - intA) / (intB - intA)).coerceIn(0.0, 1.0)
+        val nB = (f * length).roundToInt()
+        val pattern = (0 until length).map { i ->
+            if (((i + 1) * nB) / length > (i * nB) / length) reqB else reqA
+        }
+        val expected = intA + (intB - intA) * nB / length
+        return DitherPlan(pattern, expected, nB)
+    }
 }
+
+data class DitherPlan(
+    /** Frame-duration requests, repeated in order. */
+    val pattern: List<Long>,
+    /** Expected mean interval in ns. */
+    val expectedMeanNs: Double,
+    /** How many frames in the pattern use request B. */
+    val countB: Int,
+)
 
 data class FrameRecord(
     val frameNumber: Long,
