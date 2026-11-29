@@ -1,0 +1,374 @@
+package io.github.davidleemartins.crtprobe
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.MediaCodec
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Size
+import android.view.Surface
+import java.io.File
+import java.io.FileDescriptor
+import java.util.concurrent.Executor
+
+/** Manual settings applied to every request. */
+data class ManualSettings(
+    val exposureNs: Long,
+    val frameDurationNs: Long,
+    val iso: Int,
+    val focusDiopters: Float,
+    val awbLock: Boolean,
+)
+
+/**
+ * Wraps one Camera2 device and a single capture session with two outputs:
+ * the on-screen preview and a persistent MediaRecorder input surface.
+ *
+ * Keeping the recorder surface in the session from the start means recording
+ * only adds a target to the repeating request; the session (and therefore the
+ * sensor timing) is not torn down and rebuilt when recording starts.
+ *
+ * All camera callbacks run on a dedicated background thread ([handler]).
+ */
+class ProbeCamera(private val context: Context, private val listener: Listener) {
+
+    interface Listener {
+        fun onCameraReady(characteristics: CameraCharacteristics)
+        fun onCameraError(message: String)
+        /** Called on the camera thread for every completed frame. */
+        fun onFrame(frame: FrameRecord, intervalNs: Long)
+    }
+
+    val cameraId = "0"
+    val streamSize = Size(1920, 1080)
+
+    private val manager = context.getSystemService(CameraManager::class.java)
+    val characteristics: CameraCharacteristics = manager.getCameraCharacteristics(cameraId)
+
+    private var thread: HandlerThread? = null
+    var handler: Handler? = null
+        private set
+    private var executor: Executor? = null
+
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var previewSurface: Surface? = null
+    private var recorderSurface: Surface? = null
+    private var recorder: MediaRecorder? = null
+
+    @Volatile var settings: ManualSettings? = null
+        private set
+    @Volatile var isRecording = false
+        private set
+    @Volatile var lastFrameNumber: Long = -1
+        private set
+    @Volatile var captureFailures = 0
+        private set
+    private var lastTimestamp = 0L
+
+    private val opticalStabOffAvailable =
+        characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF) == true
+    private val videoStabOffAvailable =
+        characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF) == true
+
+    val sensorOrientation: Int = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+
+    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            val frame = FrameRecord(
+                frameNumber = result.frameNumber,
+                timestampNs = ts,
+                exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                frameDurationNs = result.get(CaptureResult.SENSOR_FRAME_DURATION),
+                sensitivity = result.get(CaptureResult.SENSOR_SENSITIVITY),
+                rollingShutterSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
+                tag = request.tag as? String,
+            )
+            val interval = if (lastTimestamp != 0L) ts - lastTimestamp else 0L
+            lastTimestamp = ts
+            lastFrameNumber = result.frameNumber
+            listener.onFrame(frame, interval)
+        }
+
+        override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            captureFailures++
+        }
+    }
+
+    /** Open the camera and start a preview into [texture]. */
+    @SuppressLint("MissingPermission") // The activity checks the permission first.
+    fun open(texture: SurfaceTexture) {
+        if (thread != null) return
+        val t = HandlerThread("camera").also { it.start() }
+        thread = t
+        val h = Handler(t.looper)
+        handler = h
+        executor = Executor { h.post(it) }
+
+        texture.setDefaultBufferSize(streamSize.width, streamSize.height)
+        previewSurface = Surface(texture)
+
+        try {
+            recorderSurface = createConfiguredRecorderSurface()
+        } catch (e: Exception) {
+            listener.onCameraError("Could not create the recorder surface: ${e.message}")
+            return
+        }
+
+        try {
+            manager.openCamera(cameraId, executor!!, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) {
+                    device = d
+                    createSession(d)
+                }
+
+                override fun onDisconnected(d: CameraDevice) {
+                    d.close()
+                    device = null
+                    listener.onCameraError("Camera disconnected (another app may have taken it).")
+                }
+
+                override fun onError(d: CameraDevice, error: Int) {
+                    d.close()
+                    device = null
+                    listener.onCameraError("Camera device error: ${deviceErrorName(error)}")
+                }
+            })
+        } catch (e: CameraAccessException) {
+            listener.onCameraError("Cannot open camera $cameraId: ${e.message}")
+        } catch (e: SecurityException) {
+            listener.onCameraError("Camera permission missing.")
+        }
+    }
+
+    /**
+     * A persistent input surface has no size or format until an encoder has
+     * been configured with it once. Configure (prepare) a throwaway recorder,
+     * then release it; the surface keeps its configuration and can be handed
+     * to the camera session and to later recorders.
+     */
+    private fun createConfiguredRecorderSurface(): Surface {
+        val surface = MediaCodec.createPersistentInputSurface()
+        val dummy = newRecorder()
+        val tmp = File(context.cacheDir, "recorder-setup.mp4")
+        try {
+            configureRecorder(dummy, surface, orientationHint = 0)
+            dummy.setOutputFile(tmp.absolutePath)
+            dummy.prepare()
+        } finally {
+            dummy.release()
+            tmp.delete()
+        }
+        return surface
+    }
+
+    private fun newRecorder(): MediaRecorder =
+        if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
+
+    private fun configureRecorder(r: MediaRecorder, surface: Surface, orientationHint: Int) {
+        r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+        r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+        r.setVideoSize(streamSize.width, streamSize.height)
+        // Container frame-rate hint only. Real frame timing comes from the
+        // camera buffer timestamps, so 30.075 fps material is stored as-is.
+        r.setVideoFrameRate(30)
+        r.setVideoEncodingBitRate(20_000_000)
+        r.setOrientationHint(orientationHint)
+        r.setInputSurface(surface)
+    }
+
+    private fun createSession(d: CameraDevice) {
+        val outputs = listOf(OutputConfiguration(previewSurface!!), OutputConfiguration(recorderSurface!!))
+        val config = SessionConfiguration(
+            SessionConfiguration.SESSION_REGULAR, outputs, executor!!,
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    session = s
+                    listener.onCameraReady(characteristics)
+                }
+
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    listener.onCameraError("Capture session configuration failed (preview + recorder at ${streamSize.width}x${streamSize.height}).")
+                }
+            })
+        try {
+            d.createCaptureSession(config)
+        } catch (e: Exception) {
+            listener.onCameraError("createCaptureSession failed: ${e.message}")
+        }
+    }
+
+    /** Apply new manual settings to the repeating request. Safe to call from any thread. */
+    fun apply(newSettings: ManualSettings) {
+        settings = newSettings
+        post { setRepeating() }
+    }
+
+    private fun setRepeating() {
+        val s = session ?: return
+        val req = buildRequest(includeRecorder = isRecording, frameDurationNs = null, tag = null) ?: return
+        try {
+            s.setRepeatingRequest(req, captureCallback, handler)
+        } catch (e: Exception) {
+            listener.onCameraError("setRepeatingRequest failed: ${e.message}")
+        }
+    }
+
+    /**
+     * Build one manual request.
+     * AE and AF are off; AWB may run (CONTROL_MODE_AUTO) but can be locked.
+     * Stabilization is turned off because it can crop/warp and, on some
+     * devices, change timing.
+     */
+    private fun buildRequest(includeRecorder: Boolean, frameDurationNs: Long?, tag: String?): CaptureRequest? {
+        val d = device ?: return null
+        val s = settings ?: return null
+        return try {
+            d.createCaptureRequest(CameraDevice.TEMPLATE_MANUAL).apply {
+                addTarget(previewSurface!!)
+                if (includeRecorder) addTarget(recorderSurface!!)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_MANUAL)
+                set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AWB_LOCK, s.awbLock)
+                if (videoStabOffAvailable) {
+                    set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                }
+                if (opticalStabOffAvailable) {
+                    set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                }
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, s.exposureNs)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs ?: s.frameDurationNs)
+                set(CaptureRequest.SENSOR_SENSITIVITY, s.iso)
+                set(CaptureRequest.LENS_FOCUS_DISTANCE, s.focusDiopters)
+                if (tag != null) setTag(tag)
+            }.build()
+        } catch (e: Exception) {
+            listener.onCameraError("Building request failed: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Submit ONE extra frame whose duration is longer by [extraNs], tagged so it
+     * can be found in the results. The repeating request continues afterwards.
+     * Must be called on the camera thread. Returns the last completed frame
+     * number at the moment of submission (for latency reporting), or -1.
+     */
+    fun submitNudge(extraNs: Long): Long {
+        val s = session ?: return -1
+        val base = settings ?: return -1
+        val req = buildRequest(isRecording, base.frameDurationNs + extraNs, Timing.NUDGE_TAG) ?: return -1
+        return try {
+            val at = lastFrameNumber
+            s.capture(req, captureCallback, handler)
+            at
+        } catch (e: Exception) {
+            listener.onCameraError("Nudge capture failed: ${e.message}")
+            -1
+        }
+    }
+
+    /** Start recording into [fd]. Must be called on the camera thread. */
+    fun startRecording(fd: FileDescriptor, orientationHint: Int): Boolean {
+        if (isRecording) return false
+        val r = newRecorder()
+        return try {
+            configureRecorder(r, recorderSurface!!, orientationHint)
+            r.setOutputFile(fd)
+            r.prepare()
+            r.start()
+            recorder = r
+            isRecording = true
+            setRepeating()
+            true
+        } catch (e: Exception) {
+            r.release()
+            listener.onCameraError("Could not start recording: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Stop recording. The recorder target is removed from the repeating request
+     * first, then the recorder is stopped a moment later so frames already in
+     * flight can drain. [done] runs on the camera thread.
+     */
+    fun stopRecording(done: (Boolean) -> Unit) {
+        val r = recorder
+        if (!isRecording || r == null) {
+            done(false); return
+        }
+        isRecording = false
+        setRepeating()
+        handler?.postDelayed({
+            val ok = try {
+                r.stop(); true
+            } catch (e: RuntimeException) {
+                listener.onCameraError("Recorder stop failed (no frames reached the encoder?): ${e.message}")
+                false
+            } finally {
+                r.release()
+                recorder = null
+            }
+            done(ok)
+        }, 300)
+    }
+
+    fun post(block: () -> Unit) {
+        handler?.post(block)
+    }
+
+    fun postDelayed(delayMs: Long, block: () -> Unit) {
+        handler?.postDelayed(block, delayMs)
+    }
+
+    fun close() {
+        val h = handler ?: return
+        val t = thread
+        h.post {
+            try { recorder?.let { if (isRecording) it.stop() } } catch (_: Exception) {}
+            recorder?.release(); recorder = null; isRecording = false
+            try { session?.close() } catch (_: Exception) {}
+            session = null
+            device?.close(); device = null
+            previewSurface?.release(); previewSurface = null
+            recorderSurface?.release(); recorderSurface = null
+            lastTimestamp = 0L
+            t?.quitSafely()
+        }
+        thread = null
+        handler = null
+        executor = null
+    }
+
+    private fun deviceErrorName(e: Int) = when (e) {
+        CameraDevice.StateCallback.ERROR_CAMERA_IN_USE -> "camera in use"
+        CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE -> "too many cameras open"
+        CameraDevice.StateCallback.ERROR_CAMERA_DISABLED -> "camera disabled by policy"
+        CameraDevice.StateCallback.ERROR_CAMERA_DEVICE -> "fatal device error"
+        CameraDevice.StateCallback.ERROR_CAMERA_SERVICE -> "camera service error"
+        else -> "code $e"
+    }
+}
