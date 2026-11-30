@@ -4,6 +4,11 @@ An Android app for testing whether a phone's Camera2 API can lock exposure and f
 
 It is a test tool, not a camera app: plain UI, no filters, no looks.
 
+> [!NOTE]
+> The feasibility work is done. The real app built on these results is
+> **[Beamlock: CRT Camera](https://github.com/davidleemartins/beamlock)**. crt-probe is kept for reference and
+> for measuring new phones.
+
 ## Download and install
 
 Every push to `main` builds a debug APK and publishes it here:
