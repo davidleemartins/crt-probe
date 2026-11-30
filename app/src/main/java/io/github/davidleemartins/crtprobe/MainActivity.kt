@@ -603,9 +603,9 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         if (hz == null || hz < 40 || hz > 120) refreshField.setText("60.10")
         kField.setText("")
         setBusy(true)
-        appendOutput("==== Debug testing: high-speed band calibration, about 40 s. Keep the phone still. ====")
+        appendOutput("==== Debug testing: calibrate, then hide the sliver during one continuous recording (about 50 s). Keep the phone still. ====")
         summary.appendLine("==== Debug testing started ====")
-        runHsBandSuite(next = {
+        runHsBandSuite(hideMode = true, next = {
             appendOutput("==== Debug testing finished. Pull Download/crt-probe/${store.sessionName}/ and Movies/crt-probe/ ====")
             summary.appendLine("==== Debug testing finished ====")
             writeSummary()
@@ -657,7 +657,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
      *     correcting with small nudges.
      *  6. Record 8 s at the sync exposure with the mixed pattern.
      */
-    private fun runHsBandSuite(next: (() -> Unit)? = null) {
+    private fun runHsBandSuite(next: (() -> Unit)? = null, hideMode: Boolean = false) {
         stepNext = next
         val cam = camera ?: return endStep()
         val hz = refreshField.text.toString().trim().toDoubleOrNull()
@@ -686,6 +686,8 @@ class MainActivity : Activity(), ProbeCamera.Listener {
         var stopped = false
         var pattern: List<Long> = listOf(f0)
         val results = StringBuilder()
+        var recStart = 0L
+        fun clipTime() = if (recStart > 0) "%5.1f s".format((now() - recStart) / 1000.0) else "  ?  "
 
         setBusy(true)
         say("== High-speed band calibration at ${"%.3f".format(hz)} Hz (T = ${fmtUs(t)} µs) ==")
@@ -754,8 +756,10 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             }
         }
 
+        var currentExp = half
         fun applyPattern(fds: List<Long>, exp: Long, then: () -> Unit) {
             pattern = fds
+            currentExp = exp
             cam.post {
                 val err = cam.hsRepeatPattern(case(fds[0], exp), fds, awbLock = true)
                 runOnUiThread { if (err != null) fail(err) else then() }
@@ -777,7 +781,8 @@ class MainActivity : Activity(), ProbeCamera.Listener {
 
         fun nudge(perFrameNs: Long, then: (String?) -> Unit) {
             cam.post {
-                val err = cam.hsNudge(case(pattern[0], half), awbLock = true, extraNs = perFrameNs)
+                // Same exposure as the running frames, so the nudged frames look identical.
+                val err = cam.hsNudge(case(pattern[0], currentExp), awbLock = true, extraNs = perFrameNs)
                 runOnUiThread { then(err) }
             }
         }
@@ -898,6 +903,135 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             step()
         }
 
+        // ---- Hide test: keep the sliver in the part of the band's cycle that never
+        // shows on screen, without stopping the camera or the recording. ----
+
+        /** Look for the sliver every 50 ms; NaN entries mean "not visible". */
+        fun dipSample(durationMs: Long, done: (List<Double>) -> Unit) {
+            val out = ArrayList<Double>()
+            collectBitmaps(durationMs, { bmp ->
+                out += BandTracker.findDip(previewProfile(bmp, axis).first, region!!)
+            }) { done(out) }
+        }
+
+        fun finishHideTest() {
+            showProgress("Saving the recording…", 0.96, 0.98, 800)
+            cam.post {
+                cam.hsStopRecorder { ok ->
+                    runOnUiThread {
+                        calibVideo?.let {
+                            store.finishVideo(it, keep = ok)
+                            if (ok) say("  saved Movies/crt-probe/${it.displayName}")
+                        }
+                        calibVideo = null
+                        finishAll()
+                    }
+                }
+            }
+        }
+
+        /**
+         * Hold the hidden sliver "blind" for [durationMs]: the sliver can't be seen
+         * while it's hidden, so every 5 s apply the correction the measured drift
+         * calls for. At 8 s and 12 s send deliberate test nudges (+1 ms then -1 ms
+         * per frame) to check that nudges don't show. Check every second that no
+         * line is visible on screen.
+         */
+        fun holdBlind(g: Double, drift: Double, durationMs: Long) {
+            showProgress("Holding the sliver hidden (${durationMs / 1000} s)…", 0.70, 0.96, durationMs)
+            val start = now()
+            var checks = 0
+            var visible = 0
+            var corrections = 0
+            val visibleAt = ArrayList<String>()
+            var lastK = 0
+            fun loop() {
+                val k = ((now() - start) / 1000).toInt()
+                if (now() - start >= durationMs) {
+                    say("  hold finished: sliver visible in $visible of $checks checks" +
+                        (if (visibleAt.isNotEmpty()) " (clip times ${visibleAt.joinToString()})" else "") +
+                        "; $corrections drift correction(s)")
+                    results.appendLine("  Hidden hold: ${durationMs / 1000} s, sliver visible in $visible of $checks checks, $corrections correction(s), 2 test nudges of +500 µs")
+                    finishHideTest(); return
+                }
+                if (k != lastK) {
+                    lastK = k
+                    var extraPerFrameUs = 0.0
+                    if (k % 5 == 0) {
+                        // Feed-forward: undo the drift of the last 5 s. At the sync exposure
+                        // frames can only be lengthened (a shorter frame than the exposure is
+                        // stretched by the camera), so corrections that would need shorter
+                        // frames are skipped; the hidden zone is wide enough for this test.
+                        val shiftUs = (-drift * 5.0) / g
+                        if (shiftUs > 0) {
+                            extraPerFrameUs += shiftUs / 2
+                            corrections++
+                            say("  ${clipTime()}  drift correction %+.1f µs per frame".format(shiftUs / 2))
+                        } else say("  ${clipTime()}  drift correction skipped (would need shorter frames)")
+                    }
+                    if (k == 8 || k == 12) { extraPerFrameUs += 500.0; say("  ${clipTime()}  test nudge +500 µs per frame") }
+                    if (extraPerFrameUs != 0.0) nudge((extraPerFrameUs * 1000).roundToLong()) { e -> if (e != null) say("  nudge failed: $e") }
+                }
+                dipSample(300) { d ->
+                    checks++
+                    if (d.count { it.isFinite() } >= 2) { visible++; visibleAt += clipTime().trim() }
+                    after(450) { loop() }
+                }
+            }
+            loop()
+        }
+
+        fun hideTest(g: Double, drift: Double) {
+            val reg = region!!
+            val periodPx = kotlin.math.abs(g) * t / 1000.0
+            val screenPx = (reg.last - reg.first).toDouble()
+            val hiddenPx = periodPx - screenPx
+            say("Hide test: switching to the sync exposure (${fmtUs(nearFull.toDouble())} µs) without stopping the camera…")
+            say("  band cycle about %.0f px, screen %.0f px → hidden zone about %.0f px".format(periodPx, screenPx, hiddenPx))
+            results.appendLine("  Hidden zone: about %.0f px of a %.0f px band cycle (screen %.0f px)".format(hiddenPx, periodPx, screenPx))
+            if (hiddenPx < 30) say("  warning: the hidden zone is very narrow")
+            // Aim for the middle of the hidden zone (past the bottom of the screen).
+            val target = reg.last + hiddenPx / 2
+            showProgress("Finding the sliver…", 0.58, 0.64, 1600)
+            fun hideFrom(pos: Double, attempt: Int) {
+                var shiftUs = BandTracker.parkShiftUs(pos, target, g, t / 1000.0)
+                // Only lengthen frames (see holdBlind); going "the long way round" a full
+                // refresh period ends at the same place.
+                if (shiftUs < 0) shiftUs += t / 1000.0
+                say("  ${clipTime()}  sliver at %.0f; nudging %+.0f µs per frame to hide it".format(pos, shiftUs / 2))
+                showProgress("Hiding the sliver…", 0.64, 0.70, 1400)
+                nudge((shiftUs * 1000 / 2).roundToLong()) { e ->
+                    if (e != null) { fail("nudge failed: $e"); return@nudge }
+                    after(600) {
+                        dipSample(600) { d ->
+                            val seen = d.filter { it.isFinite() }
+                            when {
+                                seen.size <= 1 -> {
+                                    say("  ${clipTime()}  sliver hidden")
+                                    results.appendLine("  Hiding: hidden after ${attempt + 1} nudge(s)")
+                                    holdBlind(g, drift, 20_000)
+                                }
+                                attempt < 3 -> { say("  still visible at %.0f; trying again".format(seen.average())); hideFrom(seen.average(), attempt + 1) }
+                                else -> fail("couldn't hide the sliver after 4 nudges")
+                            }
+                        }
+                    }
+                }
+            }
+            applyPattern(pattern, nearFull) {
+                after(700) {
+                    dipSample(800) { d ->
+                        val seen = d.filter { it.isFinite() }
+                        if (seen.size < 4) {
+                            say("  ${clipTime()}  no sliver visible at the start (it may already be hidden)")
+                            results.appendLine("  Hiding: sliver was not visible at the start")
+                            holdBlind(g, drift, 20_000)
+                        } else hideFrom(seen.average(), 0)
+                    }
+                }
+            }
+        }
+
         /** Mix two camera steps so the average drift is zero, then verify. */
         fun mix(g: Double, fStar: Double) {
             val offsets = listOf(6_000L, 12_000L, 24_000L)
@@ -914,7 +1048,7 @@ class MainActivity : Activity(), ProbeCamera.Listener {
                             results.appendLine("  Timing: $desc")
                             results.appendLine("  Remaining drift: %+.2f px/s (band would cross the screen about every %s)".format(s.pxPerSec, fmtSeconds(cycle)))
                             say("  remaining drift %+.2f px/s → about %s per trip across the screen".format(s.pxPerSec, fmtSeconds(cycle)))
-                            park(g) { stopCalibClip() }
+                            if (hideMode) hideTest(g, s.pxPerSec) else park(g) { stopCalibClip() }
                         }
                     }
                 }
@@ -1027,14 +1161,16 @@ class MainActivity : Activity(), ProbeCamera.Listener {
             collector = null
             cam.openHighSpeed(onReady = {
                 runOnUiThread {
-                    val v = try { store.createVideo("hs-calibration-%.3fHz".format(hz)) } catch (e: Exception) { null }
+                    val v = try { store.createVideo((if (hideMode) "hs-hide-test-%.3fHz" else "hs-calibration-%.3fHz").format(hz)) } catch (e: Exception) { null }
                     if (v == null) { fail("could not create a video file"); return@runOnUiThread }
                     calibVideo = v
                     showProgress("Settling white balance…", 0.05, 0.10, 1800)
                     cam.post {
-                        val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, 12_000_000, hint) ?: cam.hsRepeat(case(f0, half), awbLock = false)
+                        val err = cam.hsStartRecorder(v.pfd.fileDescriptor, 120, if (hideMode) 8_000_000 else 12_000_000, hint)
+                            ?: cam.hsRepeat(case(f0, half), awbLock = false)
                         runOnUiThread {
                             if (err != null) { fail(err); return@runOnUiThread }
+                            recStart = now()
                             after(1200) { setTiming(f0, half) { after(500) { sweep() } } }
                         }
                     }

@@ -214,6 +214,42 @@ object BandTracker {
         (0 until length).map { i -> ((i + 1) * countB) / length > (i * countB) / length }
 
     /**
+     * The leftover sliver at the sync exposure: a thin dark line on an otherwise
+     * bright screen. Returns its centre (rows) inside [region], or NaN if there
+     * is no line at least [minDepth] darker than the screen (or the dark area is
+     * too wide to be the sliver).
+     */
+    fun findDip(
+        profile: FloatArray,
+        region: IntRange,
+        smoothRadius: Int = 2,
+        minDepth: Double = 0.2,
+        maxWidthFraction: Double = 0.15,
+    ): Double {
+        val p = smooth(profile, smoothRadius)
+        val lo = max(0, region.first)
+        val hi = min(p.size - 1, region.last)
+        if (hi - lo < 10) return Double.NaN
+        val vals = (lo..hi).map { p[it] }.sorted()
+        val base = vals[vals.size / 2]
+        if (base <= 0) return Double.NaN
+        var iMin = lo
+        for (i in lo..hi) if (p[i] < p[iMin]) iMin = i
+        val depth = (base - p[iMin]) / base
+        if (depth < minDepth) return Double.NaN
+        val halfDepth = minDepth / 2
+        var l = iMin
+        var r = iMin
+        while (l - 1 >= lo && (base - p[l - 1]) / base > halfDepth) l--
+        while (r + 1 <= hi && (base - p[r + 1]) / base > halfDepth) r++
+        if (r - l + 1 > (hi - lo) * maxWidthFraction) return Double.NaN
+        var ws = 0.0
+        var w = 0.0
+        for (i in l..r) { val v = base - p[i]; ws += v * i; w += v }
+        return if (w > 0) ws / w else iMin.toDouble()
+    }
+
+    /**
      * Phase shift (µs, may be negative) that moves the band edge from [currentRow]
      * to [targetRow]. The band pattern repeats every refresh period, which is
      * |g| x period px on screen, so the shortest equivalent move is chosen.

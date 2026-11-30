@@ -95,6 +95,21 @@ class BandTrackerTest {
         assertEquals((500.0 - 0.035 * 16_639.0) / g, wrap, 1e-6)
     }
 
+    @Test fun findsThinSliver() {
+        val p = FloatArray(360) { i -> if (i < 20 || i >= 340) 5f else if (i in 200..205) 90f else 210f }
+        assertEquals(202.5, BandTracker.findDip(p, 30..330), 1.5)
+    }
+
+    @Test fun noSliverWhenScreenIsClean() {
+        val p = FloatArray(360) { i -> if (i < 20 || i >= 340) 5f else 205f + (i % 7) }
+        assertTrue(BandTracker.findDip(p, 30..330).isNaN())
+    }
+
+    @Test fun wideDarkAreaIsNotASliver() {
+        val p = FloatArray(360) { i -> if (i in 60..200) 60f else 210f }
+        assertTrue(BandTracker.findDip(p, 30..330).isNaN())
+    }
+
     @Test fun twoPointCalibration() {
         // True CRT period 16,646.6 µs. Drift (px/s) = 60 * G * (f - T) with G = 0.05 px/µs.
         val g = 0.05
